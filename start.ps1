@@ -4,7 +4,7 @@ $BackendDir = Join-Path $Root "backend"
 $FrontendDir = Join-Path $Root "frontend"
 
 Write-Host ""
-Write-Host "=== VERITAS Skydive (Standalone Open-Source Edition) ===" -ForegroundColor Green
+Write-Host "=== Windows Skydive (Standalone Open-Source Edition) ===" -ForegroundColor Green
 
 if (-not (Test-Path (Join-Path $Root ".env"))) {
     Copy-Item (Join-Path $Root ".env.example") (Join-Path $Root ".env")

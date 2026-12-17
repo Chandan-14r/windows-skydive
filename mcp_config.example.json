@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "veritas-skydive": {
+    "windows-skydive": {
       "command": "backend\\.venv\\Scripts\\python.exe",
       "args": ["backend\\mcp_server.py"],
       "cwd": "."

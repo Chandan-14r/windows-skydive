@@ -17,7 +17,7 @@ def get_health():
     w, h = get_primary_screen_size()
     return {
         "status": "healthy",
-        "service": "VERITAS Skydive Standalone API",
+        "service": "Windows Skydive Standalone API",
         "version": "1.0.0",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "providers": {

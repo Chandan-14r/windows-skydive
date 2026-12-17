@@ -210,6 +210,9 @@ def _score_target_match(candidate_name: str, query: str) -> float:
     ratio = hits / len(q_tokens)
     if hits >= 1 and ratio >= 0.65:
         return 0.72 + (ratio * 0.16)
+    # Match button/tab labels that have counts or extra badges like "App Packs (411)" for query "App Packs"
+    if len(q_tokens) >= 1 and c_alnum.startswith(q_alnum + " "):
+        return 0.88
     return 0.0
 
 
@@ -224,13 +227,13 @@ def find_screen_target_sync(
 ) -> dict[str, Any] | None:
     """Screen-First Grounding: locate visible UIA or RapidOCR target text on active/visible windows."""
     fg = skydive_win32.get_foreground_window_info()
-    uia = skydive_perception.capture_uia_controls_sync(max_items=64, timeout_sec=0.55)
+    uia = skydive_perception.capture_uia_controls_sync(max_items=96, timeout_sec=0.70)
     ocr_fg = _run_selective_ocr_boxes(
         image_bytes,
         screen_w,
         screen_h,
         fg_rect=fg.get("rect") if isinstance(fg.get("rect"), dict) else None,
-        max_boxes=38,
+        max_boxes=52,
     )
 
     candidates: list[dict[str, Any]] = []
@@ -247,7 +250,7 @@ def find_screen_target_sync(
         fg_title_low = str(fg.get("title") or "").lower()
         is_veritas_fg = "veritas" in fg_title_low or "127.0.0.1:5173" in fg_title_low or "localhost:5173" in fg_title_low
         if is_veritas_fg or best_pre < 0.80:
-            full_ocr = _run_selective_ocr_boxes(image_bytes, screen_w, screen_h, fg_rect=None, max_boxes=48)
+            full_ocr = _run_selective_ocr_boxes(image_bytes, screen_w, screen_h, fg_rect=None, max_boxes=64)
             candidates.extend(full_ocr)
 
     best_score = 0.0
@@ -260,7 +263,7 @@ def find_screen_target_sync(
         if sc < 0.72:
             continue
         ctype = str(cand.get("control_type") or "").lower()
-        if prefer_exact_button and ctype in ("button", "hyperlink", "menuitem"):
+        if prefer_exact_button and ctype in ("button", "hyperlink", "menuitem", "tabitem"):
             sc += 0.05
         if prefer_exact_button and name.lower() == query.strip().lower():
             sc += 0.03

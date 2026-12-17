@@ -53,7 +53,7 @@ def _handle_request(req: dict) -> dict | None:
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "veritas-skydive-mcp", "version": "1.0.0"},
+                "serverInfo": {"name": "windows-skydive-mcp", "version": "1.0.0"},
             },
         }
     if method == "notifications/initialized":

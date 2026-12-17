@@ -1829,14 +1829,20 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
                 "url": url,
             }
 
-    # 0d. Screen-First Smart Target Click ("Scroll to choose", "Gemini 4 Hydrogen Extra High", YouTube title, LinkedIn Follow)
-    if not re.search(r"\b(?:and|then)\s+(?:type|write|enter|input|delete|copy|paste|scroll|send|click|double[- ]?click)\b", core, re.IGNORECASE):
+    # 0d. Screen-First Smart Target Click (left/right/double click across UIA web/OS/popups + RapidOCR)
+    if not re.search(r"\b(?:and|then)\s+(?:type|write|enter|input|delete|copy|paste|scroll|send|click|double[- ]?click|right[- ]?click)\b", core, re.IGNORECASE):
         m_sc = (
-            re.match(r"^(?P<verb>click(?:\s+on)?|tap(?:\s+on)?|hit|select|choose|follow|subscribe(?:\s+to)?)\s+(?P<target>.+?)[.!?]*$", core, re.IGNORECASE)
+            re.match(
+                r"^(?P<verb>right[- ]?click(?:\s+on)?|click\s+right(?:\s+on)?|double[- ]?click(?:\s+on)?|click(?:\s+on)?|tap(?:\s+on)?|hit|select|choose|follow|subscribe(?:\s+to)?)\s+(?P<target>.+?)[.!?]*$",
+                core,
+                re.IGNORECASE,
+            )
             or re.match(r"^(?P<verb>click\s+on\s+)?(?P<target>scroll\s+to\s+choose)[.!?]*$", core, re.IGNORECASE)
         )
         if m_sc:
             verb = (m_sc.group("verb") or "click").strip().lower()
+            mouse_btn = "right" if ("right" in verb) else "left"
+            mouse_clicks = 2 if ("double" in verb) else 1
             raw_tgt = _strip_matching_quotes((m_sc.group("target") or "").strip())
             raw_tgt = re.sub(
                 r"\s+(?:which\s+is\s+present\s+on\s+(?:the\s+)?(?:current\s+)?(?:screen|window)|on\s+(?:the\s+)?(?:current|this)\s+(?:window|screen)(?:\s+itself)?|on\s+(?:the\s+)?screen)$",
@@ -1846,7 +1852,7 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
             ).strip()
             app_hint = ""
             m_in = re.search(
-                r"\s+(?:in|inside|on)\s+(?:the\s+|this\s+|that\s+)?(?P<app>antigravity|whatsapp(?:\s+beta)?|chrome|edge|microsoft\s+edge|youtube|linkedin)$",
+                r"\s+(?:in|inside|on)\s+(?:the\s+|this\s+|that\s+)?(?P<app>veritas|skydive|antigravity|whatsapp(?:\s+beta)?|chrome|edge|microsoft\s+edge|youtube|linkedin)$",
                 raw_tgt,
                 re.IGNORECASE,
             )
@@ -1869,6 +1875,8 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
                         app_hint = "youtube"
                     elif "linkedin" in ctx_phrase.lower():
                         app_hint = "linkedin"
+                    elif "veritas" in ctx_phrase.lower():
+                        app_hint = "veritas"
             if not app_hint and "whatsapp" in core.lower():
                 app_hint = "whatsapp beta"
             clean_tgt = re.sub(
@@ -1900,6 +1908,8 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
                     "raw_target": raw_tgt,
                     "app_hint": app_hint,
                     "action_verb": verb,
+                    "button": mouse_btn,
+                    "clicks": mouse_clicks,
                 }
 
     opensky_cmd = skydive_opensky.local_router.match(cleaned)
@@ -2449,22 +2459,28 @@ async def _try_fast_path_v2(
         target_text = str(parsed["target_text"]).strip()
         app_hint = str(parsed.get("app_hint") or "").strip()
         action_verb = str(parsed.get("action_verb") or "click").strip()
+        mouse_btn = str(parsed.get("button") or "left")
+        mouse_clicks = int(parsed.get("clicks") or 1)
         t0 = time.perf_counter()
         if app_hint:
-            win = await asyncio.to_thread(skydive_os_skills._find_matching_window, app_hint, exclude_veritas=True)
+            win = await asyncio.to_thread(
+                skydive_os_skills._find_matching_window,
+                app_hint,
+                exclude_veritas=("veritas" not in app_hint.lower() and "skydive" not in app_hint.lower()),
+            )
             if win and win.get("hwnd"):
                 await asyncio.to_thread(skydive_win32.window_show_command, "focus", int(win["hwnd"]))
                 await _async_abortable_sleep(runtime, 0.08)
 
-        pre_frame = await asyncio.to_thread(capture_desktop_frame, 960, 960, True)
+        pre_frame = await asyncio.to_thread(capture_desktop_frame, 1920, 1080, True)
         hit = await asyncio.to_thread(
             skydive_grounding.find_screen_target_sync,
             target_text,
             pre_frame.png_bytes,
             screen_w,
             screen_h,
-            allow_taskbar=False,
-            prefer_exact_button=(action_verb in ("follow", "subscribe", "press", "click", "tap", "hit", "cancel")),
+            allow_taskbar=("taskbar" in target_text.lower()),
+            prefer_exact_button=(action_verb in ("follow", "subscribe", "press", "click", "tap", "hit", "cancel", "select")),
         )
         # If VERITAS was covering a background popup and nothing matched on top, bring top background window forward and rescan
         if hit is None and not app_hint:
@@ -2472,7 +2488,7 @@ async def _try_fast_path_v2(
             if bg_win and bg_win.get("hwnd"):
                 await asyncio.to_thread(skydive_win32.window_show_command, "focus", int(bg_win["hwnd"]))
                 await _async_abortable_sleep(runtime, 0.10)
-                pre_frame = await asyncio.to_thread(capture_desktop_frame, 960, 960, True)
+                pre_frame = await asyncio.to_thread(capture_desktop_frame, 1920, 1080, True)
                 hit = await asyncio.to_thread(
                     skydive_grounding.find_screen_target_sync,
                     target_text,
@@ -2486,20 +2502,21 @@ async def _try_fast_path_v2(
             px = denormalize_x(hit["norm_x"], screen_w)
             py = denormalize_y(hit["norm_y"], screen_h)
             runtime.last_agent_cursor = (px, py)
-            await asyncio.to_thread(skydive_win32.click_mouse, px, py, "left", 1, 0.0)
+            await asyncio.to_thread(skydive_win32.click_mouse, px, py, mouse_btn, mouse_clicks, 0.0)
             await _async_abortable_sleep(runtime, 0.18)
-            post_frame = await asyncio.to_thread(capture_desktop_frame, 960, 960, False)
+            post_frame = await asyncio.to_thread(capture_desktop_frame, 1920, 1080, False)
             changed = post_frame.sha256 != pre_frame.sha256
-            if not changed:
+            if not changed and mouse_btn == "left":
                 # Retry click once carefully before concluding no visual change (first click may just have focused window)
-                await asyncio.to_thread(skydive_win32.click_mouse, px, py, "left", 1, 0.0)
+                await asyncio.to_thread(skydive_win32.click_mouse, px, py, mouse_btn, mouse_clicks, 0.0)
                 await _async_abortable_sleep(runtime, 0.18)
-                post_frame = await asyncio.to_thread(capture_desktop_frame, 960, 960, False)
+                post_frame = await asyncio.to_thread(capture_desktop_frame, 1920, 1080, False)
                 changed = post_frame.sha256 != pre_frame.sha256
             step_ms = int((time.perf_counter() - t0) * 1000)
+            step_action = "right_click" if mouse_btn == "right" else ("double_click" if mouse_clicks == 2 else "click")
             await _record_step(
                 1,
-                "click",
+                step_action,
                 {
                     "query": target_text,
                     "matched": hit["name"],
@@ -2507,7 +2524,7 @@ async def _try_fast_path_v2(
                     "score": hit["score"],
                     "verified_change": changed,
                 },
-                f"Screen-First click '{hit['name']}'",
+                f"Screen-First {step_action} '{hit['name']}'",
                 step_ms,
                 norm_x=hit["norm_x"],
                 norm_y=hit["norm_y"],
@@ -2519,14 +2536,14 @@ async def _try_fast_path_v2(
                     "used_model": f"screen-first-{hit['source']}",
                     "step_count": 1,
                     "final_summary": (
-                        f"Clicked '{hit['name']}' at ({px}, {py}), but the screen did not visibly change — "
-                        "check if the window or dialog dismissed."
+                        f"Clicked '{hit['name']}' ({step_action}) at ({px}, {py}), but the screen did not visibly change — "
+                        "check if the window or dialog responded."
                     ),
                 }
             return {
                 "used_model": f"screen-first-{hit['source']}",
                 "step_count": 1,
-                "final_summary": f"Clicked '{hit['name']}' on screen (verified screen update cleanly).",
+                "final_summary": f"Executed {step_action} on '{hit['name']}' (verified screen update cleanly).",
             }
         return None
 

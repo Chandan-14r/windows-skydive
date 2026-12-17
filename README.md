@@ -1,4 +1,4 @@
-# VERITAS Skydive
+# Windows Skydive
 
 **Open-source, sub-second Windows Desktop Autopilot with Live Voice, UIA + RapidOCR Screen-First Grounding, Drop-in JSON App Packs, Cryptographic Merkle Flight Receipts, and a Zero-Cheat Camera Rock-Paper-Scissors Arena.**
 
@@ -18,7 +18,7 @@ Skydive prompts you in the UI on first launch (`Setup Keys`) or reads `.env` at 
 
 ---
 
-## Why VERITAS Skydive Stands Out
+## Why Windows Skydive Stands Out
 
 1. **Screen-First Smart Intent Engine (`UIA + RapidOCR + Win32 SendInput`)**
    - Understands what is **actually on screen right now**: clicks buttons inside modals (`Cancel`, `Continue`, `Scroll to choose`, `Follow`, model menu items, video titles) without opening duplicate apps or hallucinating completion when pixels didn't change.
@@ -50,8 +50,8 @@ Skydive prompts you in the UI on first launch (`Setup Keys`) or reads `.env` at 
 
 ### Launch with One Script
 ```powershell
-git clone https://github.com/Chandan-14r/veritas-skydive.git
-cd veritas-skydive
+git clone https://github.com/Chandan-14r/windows-skydive.git
+cd windows-skydive
 copy .env.example .env
 # Optional: paste your free GEMINI_API_KEY in .env (or configure inside the UI!)
 .\start.ps1
@@ -92,7 +92,7 @@ See [`mcp_config.example.json`](./mcp_config.example.json):
 ```json
 {
   "mcpServers": {
-    "veritas-skydive": {
+    "windows-skydive": {
       "command": "backend\\.venv\\Scripts\\python.exe",
       "args": ["backend\\mcp_server.py"]
     }

@@ -401,7 +401,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
               <Crosshair className="h-4 w-4 text-emerald-400" />
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-semibold tracking-tight text-white">SKYDIVE</span>
+              <span className="text-sm font-semibold tracking-tight text-white">WINDOWS SKYDIVE</span>
               <span className="rounded-full border border-white/10 bg-white/[0.04] px-2 py-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
                 v{statusData?.engine_version ?? "2.6"}
               </span>

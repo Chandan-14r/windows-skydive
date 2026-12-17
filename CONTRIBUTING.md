@@ -1,4 +1,4 @@
-# Contributing to VERITAS Skydive
+# Contributing to Windows Skydive
 
 We love contributions—especially new **App Packs** in `app_packs/*.json`!
 

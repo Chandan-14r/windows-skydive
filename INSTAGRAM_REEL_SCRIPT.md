@@ -3,7 +3,7 @@
 Use this shot-by-shot blueprint to record a high-retention demo video with the Obsidian Telemetry Cockpit UI.
 
 ## Setup Before Recording
-1. Set Windows display scaling nicely (`1920×1080`), open **VERITAS Skydive** (`http://127.0.0.1:5173`) on dark theme, plus YouTube, WhatsApp Beta, and Spotify open in background windows.
+1. Set Windows display scaling nicely (`1920×1080`), open **Windows Skydive** (`http://127.0.0.1:5173`) on dark theme, plus YouTube, WhatsApp Beta, and Spotify open in background windows.
 2. Put a clear free `GEMINI_API_KEY` (and optional `GROQ_API_KEY`) in `.env` so Gemini 4 Live Voice responds in real time.
 
 ## Shot List & Pacing (32s Total, 9:16 Crop or Split Screen)

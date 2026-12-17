@@ -51,6 +51,9 @@ def test_standalone_endpoints_zero_auth_setup_app_packs_and_rps():
 
 def test_standalone_popup_cancel_whatsapp_draft_and_app_pack_routing():
     assert skydive_engine._parse_fast_path_intent("Click Cancel on the harmful file warning popup")["target_text"] == "Cancel"
+    rc = skydive_engine._parse_fast_path_intent("Right click on the API Keys button in Veritas")
+    assert rc is not None and rc["button"] == "right" and rc["target_text"] == "API Keys"
+    assert skydive_grounding._score_target_match("App Packs (411)", "App Packs") >= 0.88
     wa = skydive_engine._parse_fast_path_intent("type hi in WhatsApp chat")
     assert wa is not None and wa["kind"] == "whatsapp_type_active" and wa["message"] == "hi"
     sp = skydive_engine._parse_fast_path_intent("Next song on Spotify")

@@ -1228,7 +1228,7 @@ def _scan_hwnd_uia(
                 )
                 for item in out
             }
-            unique_limit = 96 if source == "foreground" else 48
+            unique_limit = 160 if source == "foreground" else 48
             for idx in range(min(n.value, max_scan)):
                 ch = ctypes.c_void_p()
                 if get_el(arr, idx, ctypes.byref(ch)) == 0 and ch.value:
@@ -1274,7 +1274,7 @@ def _collect_uia_controls_worker(max_items: int, outer_deadline: float) -> list[
     def _run_fg() -> None:
         nonlocal fg_items
         try:
-            fg_items = _scan_hwnd_uia(fg_hwnd, "foreground", screen_w, screen_h, max_scan=1200)
+            fg_items = _scan_hwnd_uia(fg_hwnd, "foreground", screen_w, screen_h, max_scan=2400)
         except Exception:
             fg_items = []
         finally:
