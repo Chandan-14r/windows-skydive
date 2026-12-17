@@ -1,0 +1,60 @@
+{
+  "id": "vscode-ide",
+  "name": "VS Code & IDEs",
+  "category": "Developer",
+  "icon": "code-2",
+  "process_hints": [
+    "Code.exe",
+    "Cursor.exe",
+    "Antigravity.exe"
+  ],
+  "window_keywords": [
+    "visual studio code",
+    "cursor",
+    "antigravity"
+  ],
+  "description": "Quick palette, toggle terminal, save/undo, find in files, and clean selected-text delete.",
+  "actions": [
+    {
+      "label": "Toggle Terminal",
+      "goal": "Toggle terminal in VS Code",
+      "triggers": [
+        "toggle terminal(?: in vs code)?",
+        "open terminal in vs code"
+      ],
+      "kind": "hotkey",
+      "keys": [
+        "ctrl",
+        "grave"
+      ],
+      "focus_app": "visual studio code"
+    },
+    {
+      "label": "Command Palette",
+      "goal": "Open command palette in VS Code",
+      "triggers": [
+        "open command palette(?: in vs code)?"
+      ],
+      "kind": "hotkey",
+      "keys": [
+        "ctrl",
+        "shift",
+        "p"
+      ],
+      "focus_app": "visual studio code"
+    },
+    {
+      "label": "Quick Open File",
+      "goal": "Quick open file in VS Code",
+      "triggers": [
+        "quick open file(?: in vs code)?"
+      ],
+      "kind": "hotkey",
+      "keys": [
+        "ctrl",
+        "p"
+      ],
+      "focus_app": "visual studio code"
+    }
+  ]
+}

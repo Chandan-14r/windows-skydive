@@ -1,0 +1,19 @@
+# Secrets & Runtime Data
+.env
+backend/.env
+backend/data/*.db
+backend/data/skydive_frames/
+
+# Python / Virtualenvs
+backend/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Logs
+*.log

@@ -1,0 +1,42 @@
+{
+  "id": "discord-slack",
+  "name": "Discord & Teams",
+  "category": "Communication",
+  "icon": "headphones",
+  "process_hints": [
+    "Discord.exe",
+    "ms-teams.exe",
+    "slack.exe"
+  ],
+  "window_keywords": [
+    "discord",
+    "teams",
+    "slack"
+  ],
+  "description": "Quick channel switcher, mute/deafen toggle, and instant push-to-draft messaging.",
+  "actions": [
+    {
+      "label": "Open Discord",
+      "goal": "Open Discord",
+      "triggers": [
+        "open discord"
+      ],
+      "kind": "launch",
+      "target": "discord"
+    },
+    {
+      "label": "Quick Switcher",
+      "goal": "Open Discord quick switcher",
+      "triggers": [
+        "discord quick switcher",
+        "switch channel in discord"
+      ],
+      "kind": "hotkey",
+      "keys": [
+        "ctrl",
+        "k"
+      ],
+      "focus_app": "discord"
+    }
+  ]
+}

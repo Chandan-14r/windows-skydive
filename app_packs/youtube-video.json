@@ -1,0 +1,44 @@
+{
+  "id": "youtube-video",
+  "name": "YouTube Player",
+  "category": "Video",
+  "icon": "youtube",
+  "process_hints": [
+    "msedge.exe",
+    "chrome.exe"
+  ],
+  "window_keywords": [
+    "youtube"
+  ],
+  "description": "Maximize/fullscreen video player via UIA button or 'f', caption toggle, mute, and title click.",
+  "actions": [
+    {
+      "label": "Fullscreen Video",
+      "goal": "Maximize the YouTube video",
+      "triggers": [
+        "maximize .*youtube video"
+      ],
+      "kind": "builtin"
+    },
+    {
+      "label": "Toggle Mute Video",
+      "goal": "Mute YouTube video",
+      "triggers": [
+        "^(?:mute|unmute)(?: the)? youtube(?: video)?$"
+      ],
+      "kind": "press_key",
+      "key": "m",
+      "focus_app": "youtube"
+    },
+    {
+      "label": "Toggle Captions",
+      "goal": "Toggle captions on YouTube",
+      "triggers": [
+        "^(?:toggle|turn on|turn off) captions(?: on youtube)?$"
+      ],
+      "kind": "press_key",
+      "key": "c",
+      "focus_app": "youtube"
+    }
+  ]
+}

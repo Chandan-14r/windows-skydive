@@ -1,0 +1,26 @@
+{
+  "id": "obsidian",
+  "name": "Obsidian Notes",
+  "category": "Productivity",
+  "icon": "book-open",
+  "process_hints": ["Obsidian.exe"],
+  "window_keywords": ["obsidian"],
+  "description": "Quick switcher, daily note, and command palette shortcuts for Obsidian.",
+  "actions": [
+    {
+      "label": "Open Obsidian",
+      "goal": "Open Obsidian",
+      "triggers": ["open obsidian", "launch obsidian"],
+      "kind": "launch",
+      "target": "obsidian"
+    },
+    {
+      "label": "Quick Switcher",
+      "goal": "Open Obsidian quick switcher",
+      "triggers": ["quick switcher in obsidian", "switch note in obsidian"],
+      "kind": "hotkey",
+      "keys": ["ctrl", "o"],
+      "focus_app": "obsidian"
+    }
+  ]
+}

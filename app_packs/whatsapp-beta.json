@@ -1,0 +1,44 @@
+{
+  "id": "whatsapp-beta",
+  "name": "WhatsApp Beta",
+  "category": "Messaging",
+  "icon": "message-circle",
+  "process_hints": [
+    "WhatsApp.Root.exe",
+    "WhatsApp.exe"
+  ],
+  "window_keywords": [
+    "whatsapp beta",
+    "whatsapp"
+  ],
+  "description": "Draft-first UIA-verified chat search, voice mic toggle, confirmation gate & popup click.",
+  "actions": [
+    {
+      "label": "Open WhatsApp",
+      "goal": "Open WhatsApp Beta",
+      "triggers": [
+        "open whatsapp",
+        "launch whatsapp"
+      ],
+      "kind": "launch",
+      "target": "whatsapp beta"
+    },
+    {
+      "label": "Search & Draft Msg",
+      "goal": "Open WhatsApp Beta and open chat with Mom and send hello",
+      "triggers": [
+        "send .* whatsapp",
+        "chat with .*"
+      ],
+      "kind": "builtin"
+    },
+    {
+      "label": "Voice Mic On",
+      "goal": "Turn on the mic in WhatsApp Beta",
+      "triggers": [
+        "turn on.*mic.*whatsapp"
+      ],
+      "kind": "builtin"
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "id": "spotify-media",
+  "name": "Spotify & Media",
+  "category": "Media",
+  "icon": "music",
+  "process_hints": [
+    "Spotify.exe",
+    "vlc.exe"
+  ],
+  "window_keywords": [
+    "spotify",
+    "vlc",
+    "media player"
+  ],
+  "description": "Instant play/pause, next/previous track, search playlist, and volume/mute hotkeys.",
+  "actions": [
+    {
+      "label": "Open Spotify",
+      "goal": "Open Spotify",
+      "triggers": [
+        "open spotify",
+        "launch spotify"
+      ],
+      "kind": "launch",
+      "target": "spotify"
+    },
+    {
+      "label": "Play / Pause Media",
+      "goal": "Play or pause media",
+      "triggers": [
+        "^(?:play|pause)(?: the)?(?: music| song| spotify| media)$"
+      ],
+      "kind": "press_key",
+      "key": "playpause"
+    },
+    {
+      "label": "Next Track",
+      "goal": "Next song on Spotify",
+      "triggers": [
+        "^(?:next|skip)(?: the)?(?: song| track| music)(?: on spotify)?$"
+      ],
+      "kind": "press_key",
+      "key": "nexttrack"
+    },
+    {
+      "label": "Previous Track",
+      "goal": "Previous song on Spotify",
+      "triggers": [
+        "^(?:previous|prev)(?: the)?(?: song| track| music)(?: on spotify)?$"
+      ],
+      "kind": "press_key",
+      "key": "prevtrack"
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "id": "chrome-edge",
+  "name": "Chrome & Edge",
+  "category": "Browsers",
+  "icon": "globe",
+  "process_hints": [
+    "msedge.exe",
+    "chrome.exe"
+  ],
+  "window_keywords": [
+    "edge",
+    "chrome",
+    "youtube",
+    "google",
+    "linkedin"
+  ],
+  "description": "Instant sub-second search, URL open, tab switching, zoom scale, and video fullscreen.",
+  "actions": [
+    {
+      "label": "New Search",
+      "goal": "Open Microsoft Edge and search Gemini 4",
+      "triggers": [
+        "search .* edge",
+        "search .* chrome"
+      ],
+      "kind": "builtin"
+    },
+    {
+      "label": "Close Tab",
+      "goal": "Close tab",
+      "triggers": [
+        "close tab"
+      ],
+      "kind": "hotkey",
+      "keys": [
+        "ctrl",
+        "w"
+      ]
+    },
+    {
+      "label": "Reopen Closed Tab",
+      "goal": "Reopen closed tab",
+      "triggers": [
+        "reopen closed tab",
+        "restore tab"
+      ],
+      "kind": "hotkey",
+      "keys": [
+        "ctrl",
+        "shift",
+        "t"
+      ]
+    }
+  ]
+}
