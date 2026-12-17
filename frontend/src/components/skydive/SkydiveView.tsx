@@ -391,7 +391,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
   };
 
   return (
-    <div className="h-full overflow-y-auto px-2.5 sm:px-5 pb-16 pt-2">
+    <div className="h-full overflow-y-auto px-2.5 sm:px-5 pb-24 pt-2">
       {/* Main Obsidian Telemetry Cockpit Frame */}
       <div className="max-w-7xl mx-auto rounded-[28px] border border-white/[0.08] bg-[#07090e] text-slate-100 shadow-[0_28px_80px_rgba(0,0,0,0.6)] overflow-hidden">
         {/* Compact 52px Single-Row Header */}
@@ -483,9 +483,9 @@ export function SkydiveView(_props: SkydiveViewProps) {
         )}
 
         {/* Main Workspace Split */}
-        <div className="p-4 sm:p-5 grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+        <div className="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
           {/* Left 8 Cols: Edge-to-Edge Live Desktop Stage + Raycast Command Dock */}
-          <div className="xl:col-span-8 space-y-3.5">
+          <div className="lg:col-span-8 space-y-3.5">
             {/* Live Stage Header Bar */}
             <div className="flex items-center justify-between gap-2 px-1">
               <div className="flex items-center gap-2 min-w-0">
@@ -852,7 +852,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
           </div>
 
           {/* Right 4 Cols: Clean Visual Action Rail & Merkle Flight Recorder */}
-          <div className="xl:col-span-4 rounded-2xl border border-white/[0.08] bg-[#0b0e16] p-4 space-y-3.5">
+          <div className="lg:col-span-4 rounded-2xl border border-white/[0.08] bg-[#0b0e16] p-4 space-y-3.5">
             <div className="flex items-center gap-1 rounded-full border border-white/10 bg-[#07090e] p-1">
               {(
                 [

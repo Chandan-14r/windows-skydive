@@ -56,14 +56,14 @@ export function ApiKeySetupModal({ open, onClose, setup, onSaved }: ApiKeySetupM
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.16, ease: [0.23, 1, 0.32, 1] }}
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <motion.div
             initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, transform: "scale(0.95) translateY(8px)" }}
             animate={{ opacity: 1, transform: "scale(1) translateY(0px)" }}
             exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, transform: "scale(0.96) translateY(6px)" }}
             transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
-            className="w-full max-w-lg rounded-[28px] border border-white/12 bg-[#0d1119] p-6 text-slate-100 shadow-[0_32px_90px_rgba(0,0,0,0.75)] space-y-5"
+            className="w-full max-w-lg max-h-[86vh] overflow-y-auto rounded-[28px] border border-white/12 bg-[#0d1119] p-6 text-slate-100 shadow-[0_32px_90px_rgba(0,0,0,0.75)] space-y-5"
           >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">
@@ -163,7 +163,7 @@ export function ApiKeySetupModal({ open, onClose, setup, onSaved }: ApiKeySetupM
                   value={ollamaUrl}
                   onChange={(e) => setOllamaUrl(e.target.value)}
                   aria-label="Ollama Base URL"
-                  className="w-40 rounded-lg border border-white/10 bg-[#07090e] px-2 py-1 text-[11px] font-mono text-slate-200 focus:outline-none focus:border-emerald-500"
+                  className="w-48 rounded-lg border border-white/10 bg-[#07090e] px-2.5 py-1 text-[11px] font-mono text-slate-200 focus:outline-none focus:border-emerald-500"
                 />
               </div>
 
