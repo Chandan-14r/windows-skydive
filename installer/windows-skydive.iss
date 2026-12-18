@@ -1,5 +1,5 @@
 #define AppName "Windows Skydive"
-#define AppVersion "1.0.2"
+#define AppVersion "1.0.3"
 
 [Setup]
 AppName={#AppName}
@@ -9,7 +9,7 @@ AppPublisherURL=https://github.com/Chandan-14r/windows-skydive
 DefaultDirName={autopf}\Windows Skydive
 DefaultGroupName=Windows Skydive
 OutputDir=..\dist
-OutputBaseFilename=WindowsSkydive-Setup-1.0.2
+OutputBaseFilename=WindowsSkydive-Setup-1.0.3
 Compression=lzma2
 SolidCompression=yes
 PrivilegesRequired=lowest

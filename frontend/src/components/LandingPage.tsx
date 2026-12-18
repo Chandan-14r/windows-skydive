@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 
 const DOWNLOAD_URL =
-  "https://github.com/Chandan-14r/windows-skydive/releases/download/v1.0.2/WindowsSkydive-Setup-1.0.2.exe";
+  "https://github.com/Chandan-14r/windows-skydive/releases/download/v1.0.3/WindowsSkydive-Setup-1.0.3.exe";
 const GEMINI_URL = "https://aistudio.google.com/apikey";
 const GROQ_URL = "https://console.groq.com/keys";
 

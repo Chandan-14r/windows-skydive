@@ -1,15 +1,14 @@
 """Frozen Windows Skydive launcher."""
 
-import json
 import os
 import socket
 import threading
 import time
 import urllib.error
 import urllib.request
-import webbrowser
 
 import uvicorn
+import webview
 
 from app.main import app
 
@@ -17,12 +16,12 @@ from app.main import app
 def _is_skydive_server(port: int) -> bool:
     try:
         with urllib.request.urlopen(
-            f"http://127.0.0.1:{port}/api/health",
-            timeout=0.75,
+            f"http://127.0.0.1:{port}/",
+            timeout=1.5,
         ) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-        return payload.get("service") == "Windows Skydive Standalone API"
-    except (OSError, ValueError, urllib.error.URLError):
+            page = response.read().decode("utf-8", errors="ignore")
+        return "Windows Skydive" in page
+    except (OSError, urllib.error.URLError):
         return False
 
 
@@ -39,13 +38,22 @@ def _find_available_port(preferred: int) -> int:
     raise RuntimeError("No free local port available for Windows Skydive.")
 
 
-def _open_browser_when_ready(port: int) -> None:
-    url = f"http://127.0.0.1:{port}"
+def _wait_for_server(port: int) -> bool:
     for _ in range(60):
         if _is_skydive_server(port):
-            webbrowser.open(url)
-            return
+            return True
         time.sleep(0.5)
+    return False
+
+
+def _run_server(port: int) -> None:
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="info",
+    )
+    uvicorn.Server(config).run()
 
 
 def main() -> None:
@@ -55,13 +63,25 @@ def main() -> None:
     except ValueError:
         preferred = 8000
     port = _find_available_port(preferred)
-    browser_thread = threading.Thread(
-        target=_open_browser_when_ready,
-        args=(port,),
-        daemon=True,
+    if _is_skydive_server(port):
+        url = f"http://127.0.0.1:{port}"
+    else:
+        server_thread = threading.Thread(target=_run_server, args=(port,), daemon=True)
+        server_thread.start()
+        if not _wait_for_server(port):
+            raise RuntimeError("Windows Skydive server did not start.")
+        url = f"http://127.0.0.1:{port}"
+
+    webview.create_window(
+        "Windows Skydive",
+        url=url,
+        width=1280,
+        height=820,
+        min_size=(960, 640),
+        background_color="#05070b",
+        text_select=False,
     )
-    browser_thread.start()
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
+    webview.start(gui="edgechromium", private_mode=False)
 
 
 if __name__ == "__main__":

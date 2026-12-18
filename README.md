@@ -3,7 +3,7 @@
 **Voice-first Windows desktop automation with live screen intelligence, safe WhatsApp drafting, app packs, and verifiable flight receipts.**
 
 - **Website:** https://windows-skydive.vercel.app
-- **Download Windows installer:** https://github.com/Chandan-14r/windows-skydive/releases/download/v1.0.2/WindowsSkydive-Setup-1.0.2.exe
+- **Download Windows installer:** https://github.com/Chandan-14r/windows-skydive/releases/download/v1.0.3/WindowsSkydive-Setup-1.0.3.exe
 - **Latest release:** https://github.com/Chandan-14r/windows-skydive/releases
 
 Windows Skydive runs on your Windows PC. It does not require Python, Node.js, login, OTP, or a SaaS account.
