@@ -1,109 +1,78 @@
 # Windows Skydive
 
-**Open-source, sub-second Windows Desktop Autopilot with Live Voice, UIA + RapidOCR Screen-First Grounding, Drop-in JSON App Packs, Cryptographic Merkle Flight Receipts, and a Zero-Cheat Camera Rock-Paper-Scissors Arena.**
+**Voice-first Windows desktop automation with live screen intelligence, safe WhatsApp drafting, app packs, and verifiable flight receipts.**
 
-Zero login screens. Zero OTP gates. Zero SaaS lock-in. Runs free locally via Ollama or with your own API keys.
+- **Website:** https://windows-skydive.vercel.app
+- **Download Windows installer:** https://github.com/Chandan-14r/windows-skydive/releases/download/v1.0.1/WindowsSkydive-Setup-1.0.1.exe
+- **Latest release:** https://github.com/Chandan-14r/windows-skydive/releases
 
----
+Windows Skydive runs on your Windows PC. It does not require Python, Node.js, login, OTP, or a SaaS account.
 
-## Required & Optional API Keys (Read Before Running)
+## Main Feature: Voice Pilot
 
-Skydive prompts you in the UI on first launch (`Setup Keys`) or reads `.env` at the project root:
+Voice Pilot is the primary way to use Skydive:
 
-| Environment Variable | Tier | Unlocks | Where to Get |
-| --- | --- | --- | --- |
-| `GEMINI_API_KEY` | **Recommended (Free Tier)** | Gemini 4 Live interactive voice + Screen-to-Action Computer Use + Camera RPS AI Referee | [Google AI Studio](https://aistudio.google.com/apikey) |
-| `OPENAI_API_KEY` (`gsk_*` or `sk-*`) | **Optional Speedup** | Sub-second Groq Turn-1 UI planning (`qwen/qwen3.8-27b`, `openai/gpt-oss-20b`) | [Groq Console](https://console.groq.com/keys) |
-| `OLLAMA_BASE_URL` | **100% Free Offline (No Key)** | Local intent routing & vision fallback (`http://localhost:11434`) | [Ollama](https://ollama.com/download) |
+- Speak natural Windows commands
+- Observe the live desktop with UIA + RapidOCR
+- Launch apps, click visible controls, and type safely
+- Confirm WhatsApp messages before sending
+- Use Gemini Live voice or the local fallback
 
----
+## New Intelligence
 
-## Why Windows Skydive Stands Out
+- **Correction-aware WhatsApp contact resolution:** phrases such as `change Amith Pat to Amith Bit` resolve to the corrected contact.
+- **Safer contact selection:** Skydive never presses Enter blindly when it cannot verify a contact.
+- **Faster UIA search:** shorter, more focused UIA scans reduce WhatsApp search latency.
+- **First-run API-key guidance:** the desktop app explains which key unlocks Voice Pilot and links directly to the provider.
+- **Public website:** the Vercel page highlights Voice Pilot and links to the Windows installer.
 
-1. **Screen-First Smart Intent Engine (`UIA + RapidOCR + Win32 SendInput`)**
-   - Understands what is **actually on screen right now**: clicks buttons inside modals (`Cancel`, `Continue`, `Scroll to choose`, `Follow`, model menu items, video titles) without opening duplicate apps or hallucinating completion when pixels didn't change.
-   - Instant native Windows OS skills: split-screen window tiling, screenshot + paste/open, selection-only deletion (`Backspace`), timed reminders, smooth scrolling, and video fullscreen (`Button` / `f`).
+## Windows Installer
 
-2. **Rapid App Integration via Drop-in JSON App Packs (`app_packs/*.json`)**
-   - Automatically indexes Windows taskbar pins, installed Start Menu apps (`400+`), and live windows.
-   - Connect any new app (WhatsApp Beta, Spotify, VS Code, Chrome/Edge, Discord, Obsidian, custom internal tools) in seconds either via the **App Packs Drawer** in UI or by dropping a small JSON file into [`app_packs/`](./app_packs).
+Download the installer, run it, and launch **Windows Skydive** from the Start menu or desktop shortcut.
 
-3. **Draft-First Messaging & In-HUD Safety Gate**
-   - WhatsApp chats verify active contact headers before typing and stay in **Draft mode** until you explicitly say `"confirm"` or click **Confirm & Send**.
+The installer includes:
 
-4. **Provably Fair, Zero-Cheat Live Camera Rock-Paper-Scissors**
-   - Locks Skydive's move + random nonce under a `SHA-256` hash **before** countdown starts.
-   - Real-time OpenCV hand tracking updates a live gesture emoji (`✊ / ✋ / ✌️`) as you move, auto-falls back to a local Windows OpenCV camera bridge if browser WebRTC is blocked, and returns `"unclear"` instead of guessing dark/empty frames.
+- The Windows desktop executable
+- The local FastAPI backend
+- The production frontend
+- Built-in app packs
+- Local database and settings
 
-5. **SHA-256 Merkle Flight Receipts + MCP Server**
-   - Every mission seals step actions and frame hashes into a verifiable Merkle inclusion proof.
-   - Ships [`backend/mcp_server.py`](./backend/mcp_server.py) for Cursor, Claude Code, and AntiGravity.
+No Python or Node.js installation is required.
 
----
+## API Keys
 
-## 60-Second Windows Quickstart
+Keys are entered inside the desktop app and stored locally in `.env`. They are never placed in the public website.
 
-### Prerequisites
-- Windows 10 / 11
-- Python 3.11+
-- Node.js 18+
+| Key | Unlocks | Get a key |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Gemini Live Voice, computer-use vision, Camera RPS referee | [Google AI Studio](https://aistudio.google.com/apikey) |
+| `OPENAI_API_KEY` / Groq `gsk_*` | Faster planning and optional provider support | [Groq Console](https://console.groq.com/keys) |
+| `OLLAMA_BASE_URL` | Free local/offline fallback | [Ollama](https://ollama.com/download) |
 
-### Launch with One Script
+## Other Features
+
+- Screen-first UIA + RapidOCR grounding
+- Windows taskbar, Start menu, and live-window discovery
+- Drop-in JSON app packs
+- Draft-first WhatsApp safety gate
+- Camera Rock-Paper-Scissors with SHA-256 commit/reveal
+- SHA-256 Merkle flight receipts
+- MCP server support
+
+## Run from Source
+
+Requirements: Windows 10/11, Python 3.11+, and Node.js 18+.
+
 ```powershell
 git clone https://github.com/Chandan-14r/windows-skydive.git
 cd windows-skydive
-copy .env.example .env
-# Optional: paste your free GEMINI_API_KEY in .env (or configure inside the UI!)
+Copy-Item .env.example .env
 .\start.ps1
 ```
 
-Open **http://127.0.0.1:5173** — no login, no OTP walls.
+Open `http://127.0.0.1:5173`.
 
----
+## License
 
-## Integrate Any App in 10 Seconds (`app_packs/*.json`)
-
-Drop a file like `app_packs/notion.json`:
-```json
-{
-  "id": "notion",
-  "name": "Notion",
-  "category": "Productivity",
-  "window_keywords": ["notion"],
-  "actions": [
-    {
-      "label": "Quick Search",
-      "goal": "Quick search in Notion",
-      "triggers": ["quick search in notion"],
-      "kind": "hotkey",
-      "keys": ["ctrl", "p"],
-      "focus_app": "notion"
-    }
-  ]
-}
-```
-Restart or refresh the **App Packs** drawer and speak or click `"Quick search in Notion"`.
-
----
-
-## Use as an MCP Server (Cursor / Claude Code / AntiGravity)
-
-See [`mcp_config.example.json`](./mcp_config.example.json):
-```json
-{
-  "mcpServers": {
-    "windows-skydive": {
-      "command": "backend\\.venv\\Scripts\\python.exe",
-      "args": ["backend\\mcp_server.py"]
-    }
-  }
-}
-```
-
----
-
-## Contributing & License
-
-Pull requests adding new [`app_packs/`](./app_packs) integrations are welcome! See [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`INSTAGRAM_REEL_SCRIPT.md`](./INSTAGRAM_REEL_SCRIPT.md) for the showcase video blueprint.
-
-Licensed under the **MIT License** ([`LICENSE`](./LICENSE)).
+MIT. See [LICENSE](./LICENSE).

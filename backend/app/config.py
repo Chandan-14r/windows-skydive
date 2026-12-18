@@ -1,12 +1,17 @@
 """Central configuration for standalone VERITAS Skydive."""
 
 from pathlib import Path
+import sys
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-BACKEND_DIR = Path(__file__).resolve().parent.parent
-PROJECT_ROOT = BACKEND_DIR.parent
+if getattr(sys, "frozen", False):
+    PROJECT_ROOT = Path(sys.executable).resolve().parent
+    BACKEND_DIR = PROJECT_ROOT
+else:
+    BACKEND_DIR = Path(__file__).resolve().parent.parent
+    PROJECT_ROOT = BACKEND_DIR.parent
 ENV_FILE = PROJECT_ROOT / ".env"
 
 

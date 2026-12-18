@@ -19,6 +19,10 @@ export function ApiKeySetupModal({ open, onClose, setup, onSaved }: ApiKeySetupM
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const geminiUrl = setup?.keys?.find((key) => key.env_var === "GEMINI_API_KEY")?.get_url
+    ?? "https://aistudio.google.com/apikey";
+  const groqUrl = setup?.keys?.find((key) => key.env_var === "OPENAI_API_KEY")?.get_url
+    ?? "https://console.groq.com/keys";
 
   useEffect(() => {
     const oKey = setup?.keys?.find((k) => k.env_var === "OLLAMA_BASE_URL");
@@ -126,9 +130,19 @@ export function ApiKeySetupModal({ open, onClose, setup, onSaved }: ApiKeySetupM
 
             <form onSubmit={(e) => void handleSave(e)} className="space-y-3">
               <div>
-                <label className="block text-[11px] font-mono text-slate-300 mb-1">
-                  GEMINI_API_KEY {setup?.gemini_configured && <span className="text-emerald-400">(Configured)</span>}
-                </label>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="text-[11px] font-mono text-slate-300">
+                    GEMINI_API_KEY {setup?.gemini_configured && <span className="text-emerald-400">(Configured)</span>}
+                  </label>
+                  <a
+                    href={geminiUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-300 hover:text-emerald-200"
+                  >
+                    Get Gemini key <ExternalLink className="h-2.5 w-2.5" />
+                  </a>
+                </div>
                 <input
                   type="password"
                   value={geminiKey}
@@ -139,9 +153,19 @@ export function ApiKeySetupModal({ open, onClose, setup, onSaved }: ApiKeySetupM
               </div>
 
               <div>
-                <label className="block text-[11px] font-mono text-slate-300 mb-1">
-                  OPENAI_API_KEY / GROQ (gsk_*) <span className="text-slate-500">(Optional Speed Boost)</span>
-                </label>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="text-[11px] font-mono text-slate-300">
+                    OPENAI_API_KEY / GROQ (gsk_*) <span className="text-slate-500">(Optional Speed Boost)</span>
+                  </label>
+                  <a
+                    href={groqUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-300 hover:text-emerald-200"
+                  >
+                    Get Groq key <ExternalLink className="h-2.5 w-2.5" />
+                  </a>
+                </div>
                 <input
                   type="password"
                   value={groqOrOpenaiKey}

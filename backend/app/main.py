@@ -41,7 +41,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="Windows Skydive API",
     description="Open-Source Windows Desktop Autopilot with Live Voice, Rapid App Packs, Zero-Cheat Camera RPS & SHA-256 Merkle Flight Receipts.",
-    version="1.0.0",
+    version="1.0.1",
     lifespan=lifespan,
 )
 
@@ -56,7 +56,7 @@ app.add_middleware(
 app.include_router(health_router)
 app.include_router(skydive_router)
 
-FRONTEND_DIST = PROJECT_ROOT.parent / "frontend" / "dist"
+FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.exists():

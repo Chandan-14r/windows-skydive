@@ -8,6 +8,7 @@ import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import ctypes
+from difflib import SequenceMatcher
 import hashlib
 import io
 import json
@@ -1247,6 +1248,23 @@ _WA_NON_WHATSAPP_APP_RE = re.compile(
 
 def _normalize_whatsapp_contact(raw: str) -> str:
     s = _strip_matching_quotes((raw or "").strip()).rstrip(".!?").strip()
+    correction = re.search(
+        r"\b(?:change|replace|correct|fix)\s+(?:the\s+)?(?:contact\s+|name\s+|chat\s+)?(.+?)"
+        r"\s+(?:to|with|as)\s+(?P<final>.+?)$",
+        s,
+        flags=re.IGNORECASE,
+    )
+    if correction:
+        s = correction.group("final").strip()
+    else:
+        instead = re.search(
+            r"\binstead\s+of\s+(.+?)(?:\s*,\s*|\s+use\s+|\s+try\s+)"
+            r"(?:(?:use|try)\s+)?(?P<final>.+?)$",
+            s,
+            flags=re.IGNORECASE,
+        )
+        if instead:
+            s = instead.group("final").strip()
     s = re.sub(r"^(?:the\s+)?(?:chat\s+(?:with|for|of)|contact)\s+", "", s, flags=re.IGNORECASE).strip()
     s = re.sub(r"^(?:to|for)\s+", "", s, flags=re.IGNORECASE).strip()
     s = re.sub(r"\s+(?:in|on)\s+(?:the\s+)?whatsapp(?:\s+beta)?$", "", s, flags=re.IGNORECASE).strip()
@@ -1309,6 +1327,14 @@ def _whatsapp_name_matches(candidate: str, contact: str, *, allow_self: bool = F
         return False
     cand_words = set(re.findall(r"[a-z0-9]+", cand_clean))
     return all(tok in cand_words for tok in c_tokens)
+
+
+def _whatsapp_name_similarity(candidate: str, contact: str) -> float:
+    cand = re.sub(r"[^a-z0-9]+", " ", (candidate or "").lower()).strip()
+    want = re.sub(r"[^a-z0-9]+", " ", _normalize_whatsapp_contact(contact).lower()).strip()
+    if not cand or not want:
+        return 0.0
+    return SequenceMatcher(None, cand, want).ratio()
 
 
 def _has_whatsapp_uia_surface(uia_items: list[dict[str, Any]]) -> bool:
@@ -1422,12 +1448,16 @@ def _match_whatsapp_uia_row(uia_items: list[dict[str, Any]], contact: str) -> di
         low = name.lower()
         if not low or low in noise_names or low.startswith("contact info "):
             continue
-        if not _whatsapp_name_matches(name, contact_clean, allow_self=allow_self):
+        exact_match = _whatsapp_name_matches(name, contact_clean, allow_self=allow_self)
+        similarity = _whatsapp_name_similarity(name, contact_clean)
+        if not exact_match and similarity < 0.88:
             continue
         stripped = re.sub(r"^\d+\s+unread\s+messages?\s+", "", low).strip()
         score = 1
         if stripped.startswith(contact_clean):
             score += 4
+        if similarity >= 0.88:
+            score += int(similarity * 2)
         if ctype == "dataitem":
             score += 2
         if score > best_score:
@@ -2897,7 +2927,7 @@ async def _try_fast_path_v2(
             return None
 
         # 2. UIA-verified chat lookup & selection (prevents typing into wrong/self chat!)
-        uia1 = await asyncio.to_thread(capture_uia_controls_sync, 72, 0.7)
+        uia1 = await asyncio.to_thread(capture_uia_controls_sync, 48, 0.28)
         active_now = _whatsapp_active_recipient(uia1)
         already_in_chat = bool(active_now and _whatsapp_name_matches(active_now, contact, allow_self=allow_self))
 
@@ -2905,53 +2935,44 @@ async def _try_fast_path_v2(
             direct_row = _match_whatsapp_uia_row(uia1, contact)
             if direct_row is not None:
                 await _click_uia_item(direct_row)
-                await _async_abortable_sleep(runtime, 0.22)
+                await _async_abortable_sleep(runtime, 0.12)
             else:
                 search_box = _find_whatsapp_search_edit(uia1)
                 if search_box is not None:
                     await _click_uia_item(search_box)
-                    await _async_abortable_sleep(runtime, 0.08)
+                    await _async_abortable_sleep(runtime, 0.06)
                 else:
                     await asyncio.to_thread(skydive_win32.send_hotkey, ["ctrl", "f"])
-                    await _async_abortable_sleep(runtime, 0.06)
+                    await _async_abortable_sleep(runtime, 0.04)
 
                 await asyncio.to_thread(skydive_win32.send_unicode_text, contact, press_enter=False, clear_before=True)
-                await _async_abortable_sleep(runtime, 0.44)
+                await _async_abortable_sleep(runtime, 0.18)
 
                 if runtime.abort_flag.is_set():
                     return None
 
-                uia2 = await asyncio.to_thread(capture_uia_controls_sync, 72, 0.7)
+                uia2 = await asyncio.to_thread(capture_uia_controls_sync, 48, 0.28)
                 hit_row = _match_whatsapp_uia_row(uia2, contact)
                 if hit_row is not None:
                     await _click_uia_item(hit_row)
-                    await _async_abortable_sleep(runtime, 0.22)
+                    await _async_abortable_sleep(runtime, 0.12)
                 else:
-                    has_left_rows = _has_whatsapp_uia_surface(uia2) and any(
-                        str(it.get("control_type") or "").lower() in ("dataitem", "listitem")
-                        and 15 <= int(it.get("norm_x") or 0) <= 350
-                        and int(it.get("norm_y") or 0) >= 190
-                        for it in uia2
-                        if it.get("source") != "taskbar"
-                    )
-                    if not has_left_rows:
-                        await asyncio.to_thread(skydive_win32.press_key, "down")
-                        await _async_abortable_sleep(runtime, 0.05)
-                        await asyncio.to_thread(skydive_win32.press_key, "enter")
-                        await _async_abortable_sleep(runtime, 0.14)
+                    # Do not press Enter blindly: a wrong suggestion can select the wrong chat.
+                    # Verification below will ask the user to confirm the exact recipient.
+                    pass
 
         if runtime.abort_flag.is_set():
             return None
 
         # 3. Verify active chat header/compose recipient before returning or typing
-        uia3 = await asyncio.to_thread(capture_uia_controls_sync, 64, 0.65)
+        uia3 = await asyncio.to_thread(capture_uia_controls_sync, 48, 0.28)
         verified_rec = _whatsapp_active_recipient(uia3)
         if verified_rec and not _whatsapp_name_matches(verified_rec, contact, allow_self=allow_self):
             retry_row = _match_whatsapp_uia_row(uia3, contact)
             if retry_row is not None:
                 await _click_uia_item(retry_row)
-                await _async_abortable_sleep(runtime, 0.22)
-                uia3 = await asyncio.to_thread(capture_uia_controls_sync, 64, 0.65)
+                await _async_abortable_sleep(runtime, 0.12)
+                uia3 = await asyncio.to_thread(capture_uia_controls_sync, 48, 0.28)
                 verified_rec = _whatsapp_active_recipient(uia3)
 
         if not message:

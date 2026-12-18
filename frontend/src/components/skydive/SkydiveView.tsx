@@ -723,10 +723,10 @@ export function SkydiveView(_props: SkydiveViewProps) {
                   <button
                     type="button"
                     onClick={() => (liveVoice.connected ? liveVoice.disconnect() : void liveVoice.connect())}
-                    className={`btn-press inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-semibold transition-colors ${
+                    className={`btn-press inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[11px] font-semibold transition-all ${
                       liveVoice.connected
                         ? "border-emerald-500/60 bg-emerald-500/18 text-emerald-300"
-                        : "border-white/12 bg-[#07090e] text-slate-200 hover:border-emerald-500/45"
+                        : "border-emerald-400/65 bg-gradient-to-r from-emerald-500/25 to-sky-500/10 text-white shadow-[0_0_24px_rgba(16,185,129,0.18)] hover:border-emerald-300"
                     }`}
                   >
                     {liveVoice.connecting ? (
@@ -737,6 +737,11 @@ export function SkydiveView(_props: SkydiveViewProps) {
                       <MicOff className="h-3 w-3 text-slate-400" />
                     )}
                     <span>{liveVoice.connected ? `Voice · ${voicePreset}` : "Voice Pilot"}</span>
+                    {!liveVoice.connected && (
+                      <span className="rounded-full bg-emerald-400 px-1.5 py-0.5 text-[8px] font-black tracking-wide text-black">
+                        MAIN
+                      </span>
+                    )}
                   </button>
 
                   {!liveVoice.connected && (
