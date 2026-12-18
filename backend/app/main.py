@@ -41,7 +41,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="Windows Skydive API",
     description="Open-Source Windows Desktop Autopilot with Live Voice, Rapid App Packs, Zero-Cheat Camera RPS & SHA-256 Merkle Flight Receipts.",
-    version="1.0.1",
+    version="1.0.2",
     lifespan=lifespan,
 )
 
