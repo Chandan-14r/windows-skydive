@@ -61,7 +61,9 @@ const NON_COMMAND_REMARKS = new Set([
 ]);
 
 const EXPLICIT_DESKTOP_IMPERATIVE_RE =
-  /\b(open|launch|start|run|type|write|ask|enter|input|paste|click|double[- ]?click|right[- ]?click|tap|press|hotkey|scroll|a little more|a bit more|minimize|maximize|restore|unmaximize|snap|split|resize|scale|zoom|shrink|enlarge|screenshot|capture|snip|shut\s*down|power\s*off|turn\s*off|restart|reboot|lock|sleep|close|focus|switch\s+to|go\s+to|go\s+back|go\s+forward|browse|select|drag|move|point\s+(?:at|to)|spotlight|highlight|show\s+me|where\s+is|locate|find|compute|calculate|search|refresh|reload|reopen|new\s+tab|next\s+tab|previous\s+tab|last\s+tab|tab\s+[1-9]|address\s+bar|page\s*down|page\s*up|volume|mute|unmute|full\s*screen|bold|italicize|underline|copy|cut|undo|redo|delete|remove|clear|save|cancel\s+shut\s*down|confirm|send\s+(?:it|that|the\s+message)|yes\s+confirm|yes\s+send|go\s+ahead|follow|subscribe|remind|reminder|timer|rock\s+paper\s+scissors)\b/i;
+  /\b(call|comment|post|message|visit|navigate|look\s+up|open|launch|start|run|type|write|ask|enter|input|paste|click|double[- ]?click|right[- ]?click|tap|press|hotkey|scroll|a little more|a bit more|minimize|maximize|restore|unmaximize|snap|split|resize|scale|zoom|shrink|enlarge|screenshot|capture|snip|shut\s*down|power\s*off|turn\s*off|restart|reboot|lock|sleep|close|dismiss|focus|switch\s+to|go\s+to|go\s+back|go\s+forward|browse|select|drag|move|point\s+(?:at|to)|spotlight|highlight|show\s+me|where\s+is|locate|find|compute|calculate|search|refresh|reload|reopen|new\s+tab|next\s+tab|previous\s+tab|last\s+tab|tab\s+[1-9]|address\s+bar|page\s*down|page\s*up|volume|mute|unmute|full\s*screen|bold|italicize|underline|copy|cut|undo|redo|delete|remove|clear|save|cancel\s+shut\s*down|confirm|send\s+(?:it|that|the\s+message)|yes\s+confirm|yes\s+send|go\s+ahead|follow|subscribe|remind|reminder|timer|rock\s+paper\s+scissors)\b/i;
+
+const DIRECT_COMMAND = /^(?:(?:please|hey sky ?dive|can you|could you|would you|now|then|next|also)[, ]+)*(?:scroll|click|tap|play|watch|confirm|cancel|stop|abort|call|voice call|video call|send|search|find|open|close|dismiss|post|comment|message|draft|type|write|a little more|a bit more)\b/i;
 
 function isExplicitDesktopCommand(
   rawText: string,
@@ -69,6 +71,9 @@ function isExplicitDesktopCommand(
 ): boolean {
   const trimmed = rawText.trim();
   if (!trimmed) return false;
+  if (intent?.kind === "browser") return true;
+  if (DIRECT_COMMAND.test(trimmed)) return true;
+  if (/^(?:chat\s*gpt|(?:google\s+)?gemini|x|twitter|git\s*hub|youtube|gmail|reddit|wikipedia|claude|perplexity)[.!?]?$/i.test(trimmed)) return true;
   if (intent?.kind === "empty" || intent?.kind === "query" || intent?.kind === "navigate") {
     return false;
   }
@@ -141,13 +146,79 @@ interface SpeechRecognitionResultEvent {
   };
 }
 
-function getSpeechRecognitionCtor(): (new () => SpeechRecognitionInstance) | null {
+export function getSpeechRecognitionCtor(): (new () => SpeechRecognitionInstance) | null {
   if (typeof window === "undefined") return null;
   const w = window as unknown as {
     SpeechRecognition?: new () => SpeechRecognitionInstance;
     webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
   };
   return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
+
+/** Dictation only edits a draft. It never enters the live command dispatcher. */
+export function useCommandDictation(enabled: boolean, draft: string, write: (text: string) => void) {
+  const recognizer = useRef<SpeechRecognitionInstance | null>(null);
+  const [dictating, setDictating] = useState(false);
+  const [notice, setNotice] = useState("");
+  useEffect(() => {
+    if (!enabled) setDictating(false);
+    return () => {
+      const current = recognizer.current;
+      recognizer.current = null;
+      current?.abort();
+    };
+  }, [enabled]);
+
+  function toggleDictation() {
+    if (!enabled) return;
+    if (recognizer.current) {
+      recognizer.current.stop();
+      return;
+    }
+    const Ctor = getSpeechRecognitionCtor();
+    const fallback = "Speech unavailable. Allow microphone access, use your keyboard or press Windows + H.";
+    if (!Ctor) {
+      setNotice(fallback);
+      return;
+    }
+    const prefix = draft.trimEnd();
+    try {
+      const rec = new Ctor();
+      recognizer.current = rec;
+      rec.lang = navigator.language || "en-US";
+      rec.continuous = false;
+      rec.interimResults = true;
+      rec.onresult = (event) => {
+        if (recognizer.current !== rec) return;
+        const parts = [prefix];
+        for (let i = 0; i < event.results.length; i++) {
+          parts.push(event.results[i][0].transcript.trim());
+        }
+        write(parts.filter(Boolean).join(" ").slice(0, 1500));
+      };
+      rec.onerror = () => {
+        if (recognizer.current === rec) {
+          setNotice(fallback);
+          setDictating(false);
+          recognizer.current = null;
+        }
+      };
+      rec.onend = () => {
+        if (recognizer.current !== rec) return;
+        recognizer.current = null;
+        setDictating(false);
+        setNotice("Review or edit the text before running it.");
+      };
+      setNotice("");
+      rec.start();
+      setDictating(true);
+    } catch {
+      recognizer.current = null;
+      setDictating(false);
+      setNotice(fallback);
+    }
+  }
+  return { dictating, notice, toggleDictation };
 }
 
 function getAudioContextCtor(): typeof AudioContext {
@@ -312,12 +383,28 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [speaking, setSpeaking] = useState(false);
+  const [spokenReplies, setSpokenReplies] = useState(() => {
+    try { return localStorage.getItem("skydive.spokenReplies") === "on"; }
+    catch { return false; }
+  });
+  const spokenRef = useRef(spokenReplies);
   const [transportMode, setTransportMode] = useState<"idle" | "gemini-live" | "fallback">("idle");
   const [statusMessage, setStatusMessage] = useState<string>("");
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [userTranscript, setUserTranscript] = useState("");
   const [modelTranscript, setModelTranscript] = useState("");
   const [conversationHistory, setConversationHistory] = useState<LiveVoiceTurn[]>([]);
+  const commandTurn = useRef(false);
+  const recordCommand = useCallback((id: string, goal: string, result: string) => {
+    setConversationHistory((previous) => {
+      if (previous.some((turn) => turn.id === id)) return previous;
+      return [
+        ...previous.slice(-18),
+        { id: "goal-" + id, role: "user", text: goal },
+        { id, role: "assistant", text: result },
+      ];
+    });
+  }, []);
   const [pendingDraft, setPendingDraft] = useState<WhatsAppDraftItem | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -383,7 +470,7 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
 
   const speakShortConfirmation = useCallback(
     (text: string) => {
-      if (typeof window === "undefined" || !("speechSynthesis" in window) || !text.trim()) return;
+      if (!spokenRef.current || !("speechSynthesis" in window) || !text.trim()) return;
       try {
         window.speechSynthesis.cancel();
         const u = new SpeechSynthesisUtterance(text.slice(0, 220));
@@ -415,6 +502,19 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
     updateSpeakingState(false);
   }, [updateSpeakingState]);
 
+  const toggleReplies = useCallback(() => {
+    const enabled = !spokenRef.current;
+    spokenRef.current = enabled;
+    setSpokenReplies(enabled);
+    if (!enabled) {
+      clearAudioQueue();
+      window.speechSynthesis?.cancel();
+      lastSpokeAtRef.current = 0;
+    }
+    try { localStorage.setItem("skydive.spokenReplies", enabled ? "on" : "off"); }
+    catch { /* Keep the preference for this session. */ }
+  }, [clearAudioQueue]);
+
   const executeFallbackCommand = useCallback(
     async (rawText: string, precomputedIntent?: VoiceIntentResponse["intent"]) => {
       const text = rawText.trim();
@@ -423,10 +523,12 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
       setError(null);
       setUserTranscript(text.slice(-280));
 
-      let intent = precomputedIntent;
-      if (!intent) {
+      const direct = DIRECT_COMMAND.test(text);
+      let intent = direct ? undefined : precomputedIntent;
+      // Skip a redundant network lookup for unambiguous controls.
+      if (!intent && !direct) {
         try {
-          const res = await fetch("/api/voice/intent", {
+          const res = await fetch("/api/skydive/voice/intent", {
             method: "POST",
             credentials: "include",
             headers: { "Content-Type": "application/json" },
@@ -445,9 +547,16 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
       const isAbort =
         intent?.kind === "skydive_abort" ||
         /\b(abort|emergency stop|stop skydive|cancel skydive)\b/.test(low) ||
-        ["stop", "abort", "cancel", "halt"].includes(low.replace(/[.!?]+$/, "").trim());
+        ["stop", "abort", "halt"].includes(low.replace(/[.!?]+$/, "").trim());
 
-      if (isAbort) {
+      const cancel = /^cancel[.!?]*$/i.test(text);
+      if (cancel && !isAbort) {
+        try {
+          const response = await fetch("/api/skydive/whatsapp-draft");
+          if (response.ok && (await response.json()).draft) intent = { kind: "cancel", goal: "cancel draft" };
+        } catch { /* fall back to stop */ }
+      }
+      if (isAbort || (cancel && intent?.kind !== "cancel")) {
         try {
           setBusyMessage(null);
           await api.abortSkydive();
@@ -468,8 +577,10 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
         return;
       }
 
+      if (intentionalCloseRef.current) return;
       const hadRunning = isActRunningRef.current;
       const mode: "act" | "guide" =
+        intent?.kind === "browser" ? "act" :
         intent?.mode === "guide" ||
         intent?.kind === "skydive_guide" ||
         /\b(point\s+(?:at|to)|spotlight|highlight|where is|show me where|without clicking|guide)\b/.test(low)
@@ -479,7 +590,8 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
       const dedupeKey = `${mode}:${goal.toLowerCase().replace(/\s+/g, " ")}`;
       const prevDispatch = lastDispatchedGoalRef.current;
       const nowMs = performance.now();
-      if (prevDispatch && prevDispatch.key === dedupeKey && nowMs - prevDispatch.at < 2400) {
+      const duplicateWindow = /^(?:scroll|click|tap|a little more|a bit more)\b/i.test(goal) ? 160 : 2400;
+      if (prevDispatch && prevDispatch.key === dedupeKey && nowMs - prevDispatch.at < duplicateWindow) {
         return;
       }
       lastDispatchedGoalRef.current = { key: dedupeKey, at: nowMs };
@@ -491,7 +603,7 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
             ? `Switching directly to: ${goal}...`
             : `Executing Skydive (${mode.toUpperCase()})...`
         );
-        setModelTranscript(`Running ${mode.toUpperCase()}: ${goal}`);
+        setModelTranscript("");
         const res = await api.startSkydiveSession({
           goal,
           mode,
@@ -508,18 +620,7 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
           goal,
           mode,
         });
-        setConversationHistory((prev) => [
-          ...prev.slice(-8),
-          { id: `u-${Date.now()}`, role: "user", text },
-          { id: `a-${Date.now() + 1}`, role: "assistant", text: res.session.final_summary || `Running ${goal}` },
-        ]);
-        const replyVoice =
-          res.session.final_summary && res.session.final_summary.length > 0
-            ? res.session.final_summary
-            : mode === "guide"
-            ? "Spotlighting target."
-            : "Done.";
-        speakShortConfirmation(replyVoice);
+        if (res.session.final_summary) speakShortConfirmation(res.session.final_summary);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Failed to launch Skydive session.";
         setError(msg);
@@ -544,20 +645,23 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
     vadBusyRef.current = true;
     try {
       const wavBlob = encodeWavFromInt16Chunks(chunks, 16000);
-      const form = new FormData();
-      form.append("audio", wavBlob, "skydive-voice.wav");
-      form.append("context", "skydive");
-      form.append("mime_type", "audio/wav");
 
-      const res = await fetch("/api/voice/transcribe", {
+
+      const res = await fetch("/api/skydive/voice/transcribe", {
         method: "POST",
         credentials: "include",
-        body: form,
+        headers: { "Content-Type": "audio/wav" },
+        body: wavBlob,
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        setError(res.status === 503
+          ? "Browser speech recognition unavailable. Configure Gemini or use typed commands."
+          : "Unable to transcribe voice. Try again or use typed commands.");
+        return;
+      }
       const data = (await res.json()) as VoiceIntentResponse;
       const transcript = (data.transcript || "").trim();
-      if (transcript) {
+      if (transcript && vadActiveRef.current && !intentionalCloseRef.current) {
         await executeFallbackCommand(transcript, data.intent);
       }
     } catch {
@@ -664,6 +768,7 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
       modelTurnDoneRef.current = true;
       userTurnTextRef.current = "";
       modelTurnTextRef.current = "";
+      commandTurn.current = false;
 
       if (handshakeTimerRef.current !== null) {
         window.clearTimeout(handshakeTimerRef.current);
@@ -749,7 +854,6 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
       setStatusMessage("");
       setUserTranscript("");
       setModelTranscript("");
-      setConversationHistory([]);
       setPendingDraft(null);
       if (!preserveError) {
         setError(null);
@@ -767,6 +871,7 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
 
   const schedulePcmPlayback = useCallback(
     (b64: string) => {
+      if (!spokenRef.current) return;
       const AudioCtx = getAudioContextCtor();
       if (!playCtxRef.current) {
         playCtxRef.current = new AudioCtx();
@@ -974,16 +1079,17 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
             const chunk = msg.text;
             const startsFresh = userTurnDoneRef.current;
             userTurnDoneRef.current = false;
-            const nextU = (startsFresh ? chunk : `${userTurnTextRef.current} ${chunk}`).trim().slice(-280);
+            const nextU = (startsFresh ? chunk : `${userTurnTextRef.current}${chunk}`).slice(-1500);
+            if (startsFresh) setModelTranscript("");
             userTurnTextRef.current = nextU;
             setUserTranscript(nextU);
           } else if (msg.type === "model_transcript" && msg.text) {
             const chunk = msg.text;
             const startsFresh = modelTurnDoneRef.current;
             modelTurnDoneRef.current = false;
-            const nextM = (startsFresh ? chunk : `${modelTurnTextRef.current}${chunk}`).slice(-420);
+            const nextM = (startsFresh ? chunk : `${modelTurnTextRef.current}${chunk}`).slice(-8000);
             modelTurnTextRef.current = nextM;
-            setModelTranscript(nextM);
+            if (!commandTurn.current) setModelTranscript(nextM);
           } else if (msg.type === "turn_complete") {
             userTurnDoneRef.current = true;
             modelTurnDoneRef.current = true;
@@ -991,13 +1097,14 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
             const finishedM = modelTurnTextRef.current.trim();
             userTurnTextRef.current = "";
             modelTurnTextRef.current = "";
-            if (finishedU || finishedM) {
+            if (!commandTurn.current && (finishedU || finishedM)) {
               const nowTs = Date.now();
               const additions: LiveVoiceTurn[] = [];
               if (finishedU) additions.push({ id: `u-${nowTs}`, role: "user", text: finishedU });
               if (finishedM) additions.push({ id: `a-${nowTs + 1}`, role: "assistant", text: finishedM });
-              setConversationHistory((prev) => [...prev.slice(-(10 - additions.length)), ...additions]);
+              setConversationHistory((prev) => [...prev.slice(-(20 - additions.length)), ...additions]);
             }
+            commandTurn.current = false;
             clearTranscriptTimer();
             transcriptClearTimerRef.current = window.setTimeout(() => {
               setUserTranscript("");
@@ -1009,6 +1116,8 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
           } else if (msg.type === "skydive_busy") {
             setStatusMessage(msg.message || "Switching to latest command...");
           } else if (msg.type === "skydive_launched" && msg.session_id && msg.goal) {
+            commandTurn.current = true;
+            setModelTranscript("");
             setError(null);
             setBusyMessage(null);
             setStatusMessage(`Launched ${msg.mode === "guide" ? "Guide" : "Act"}: ${msg.goal}`);
@@ -1084,8 +1193,14 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
       if (!trimmed) return;
       setError(null);
       setBusyMessage(null);
+      if (DIRECT_COMMAND.test(trimmed)) {
+        void executeFallbackCommand(trimmed);
+        return;
+      }
       if (wsRef.current?.readyState === WebSocket.OPEN && liveReadyRef.current) {
         modelTurnDoneRef.current = true;
+        userTurnTextRef.current = trimmed;
+        setUserTranscript(trimmed);
         setModelTranscript("");
         wsRef.current.send(JSON.stringify({ type: "text", text: trimmed }));
         return;
@@ -1101,12 +1216,16 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
     connected,
     connecting,
     speaking,
+    spokenReplies,
+    toggleReplies,
     transportMode,
     statusMessage,
     busyMessage,
     userTranscript,
     modelTranscript,
     conversationHistory,
+    recordCommand,
+    speakShortConfirmation,
     pendingDraft,
     error,
     connect,

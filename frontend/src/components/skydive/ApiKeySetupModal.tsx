@@ -19,10 +19,6 @@ export function ApiKeySetupModal({ open, onClose, setup, onSaved }: ApiKeySetupM
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const geminiUrl = setup?.keys?.find((key) => key.env_var === "GEMINI_API_KEY")?.get_url
-    ?? "https://aistudio.google.com/apikey";
-  const groqUrl = setup?.keys?.find((key) => key.env_var === "OPENAI_API_KEY")?.get_url
-    ?? "https://console.groq.com/keys";
 
   useEffect(() => {
     const oKey = setup?.keys?.find((k) => k.env_var === "OLLAMA_BASE_URL");
@@ -60,14 +56,14 @@ export function ApiKeySetupModal({ open, onClose, setup, onSaved }: ApiKeySetupM
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.16, ease: [0.23, 1, 0.32, 1] }}
-          className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog" aria-modal="true" aria-label="API keys" className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <motion.div
             initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, transform: "scale(0.95) translateY(8px)" }}
             animate={{ opacity: 1, transform: "scale(1) translateY(0px)" }}
             exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, transform: "scale(0.96) translateY(6px)" }}
             transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
-            className="w-full max-w-lg max-h-[86vh] overflow-y-auto rounded-[28px] border border-white/12 bg-[#0d1119] p-6 text-slate-100 shadow-[0_32px_90px_rgba(0,0,0,0.75)] space-y-5"
+            className="w-full max-w-lg max-h-[86vh] overflow-y-auto rounded-[28px] border border-white/12 bg-[#0c152e] p-6 text-slate-100 shadow-[0_32px_90px_rgba(0,0,0,0.75)] space-y-5"
           >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">
@@ -76,17 +72,17 @@ export function ApiKeySetupModal({ open, onClose, setup, onSaved }: ApiKeySetupM
                 </div>
                 <div>
                   <h2 className="text-base font-semibold tracking-tight text-white">
-                    Skydive Engine &amp; API Keys Setup
+                    API keys &amp; local models
                   </h2>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Zero sign-in required. Connect free cloud keys or run offline with Ollama.
+                    Connect a cloud provider or choose a local Ollama model.
                   </p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={onClose}
-                aria-label="Close API setup"
+                autoFocus aria-label="Close API keys"
                 className="btn-press rounded-full p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
               >
                 <X className="h-4 w-4" />
@@ -130,19 +126,9 @@ export function ApiKeySetupModal({ open, onClose, setup, onSaved }: ApiKeySetupM
 
             <form onSubmit={(e) => void handleSave(e)} className="space-y-3">
               <div>
-                <div className="mb-1 flex items-center justify-between gap-2">
-                  <label className="text-[11px] font-mono text-slate-300">
-                    GEMINI_API_KEY {setup?.gemini_configured && <span className="text-emerald-400">(Configured)</span>}
-                  </label>
-                  <a
-                    href={geminiUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-300 hover:text-emerald-200"
-                  >
-                    Get Gemini key <ExternalLink className="h-2.5 w-2.5" />
-                  </a>
-                </div>
+                <label className="block text-[11px] font-mono text-slate-300 mb-1">
+                  GEMINI_API_KEY {setup?.gemini_configured && <span className="text-emerald-400">(Configured)</span>}
+                </label>
                 <input
                   type="password"
                   value={geminiKey}
@@ -153,19 +139,9 @@ export function ApiKeySetupModal({ open, onClose, setup, onSaved }: ApiKeySetupM
               </div>
 
               <div>
-                <div className="mb-1 flex items-center justify-between gap-2">
-                  <label className="text-[11px] font-mono text-slate-300">
-                    OPENAI_API_KEY / GROQ (gsk_*) <span className="text-slate-500">(Optional Speed Boost)</span>
-                  </label>
-                  <a
-                    href={groqUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-300 hover:text-emerald-200"
-                  >
-                    Get Groq key <ExternalLink className="h-2.5 w-2.5" />
-                  </a>
-                </div>
+                <label className="block text-[11px] font-mono text-slate-300 mb-1">
+                  OPENAI_API_KEY / GROQ (gsk_*) <span className="text-slate-500">(Optional Speed Boost)</span>
+                </label>
                 <input
                   type="password"
                   value={groqOrOpenaiKey}

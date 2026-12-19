@@ -2,10 +2,12 @@
 .env
 backend/.env
 backend/data/*.db
+backend/data/*.db-*
 backend/data/skydive_frames/
 
 # Python / Virtualenvs
 backend/.venv/
+backend/.venv312/
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -14,6 +16,11 @@ __pycache__/
 frontend/node_modules/
 frontend/dist/
 *.tsbuildinfo
+
+/dist/
+/backend/dist/
+/backend/build/
+/backend/*.spec
 
 # Logs
 *.log

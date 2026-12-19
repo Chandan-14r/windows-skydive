@@ -11,8 +11,7 @@ import {
   WandSparkles,
 } from "lucide-react";
 
-const DOWNLOAD_URL =
-  "https://github.com/Chandan-14r/windows-skydive/releases/download/v1.0.3/WindowsSkydive-Setup-1.0.3.exe";
+import {downloadUrl as DOWNLOAD_URL} from "../hosting";
 const GEMINI_URL = "https://aistudio.google.com/apikey";
 const GROQ_URL = "https://console.groq.com/keys";
 
@@ -64,10 +63,10 @@ export function LandingPage() {
               className="inline-flex items-center gap-2 rounded-full border border-white/12 bg-white/[0.04] px-5 py-3 text-sm font-medium text-slate-200 hover:border-emerald-400/40"
             >
               <MonitorSmartphone className="h-4 w-4" />
-              Open Local Cockpit
+              Try web mode
             </a>
           </div>
-          <p className="mt-3 text-xs text-slate-500">Windows 10/11 · No Python or Node.js required · Local-first</p>
+          <p className="mt-3 text-xs text-slate-500">Windows 10/11 · v1.1.0 · Opens in its own window</p>
         </div>
 
         <div className="relative rounded-[28px] border border-emerald-400/25 bg-[#0b1015]/90 p-5 shadow-[0_30px_90px_rgba(0,0,0,0.55)]">
@@ -103,10 +102,9 @@ export function LandingPage() {
               <KeyRound className="h-5 w-5 text-amber-300" />
             </span>
             <div>
-              <h2 className="text-sm font-semibold text-white">First-time setup</h2>
+              <h2 className="text-sm font-semibold text-white">Optional AI providers</h2>
               <p className="mt-1 text-xs leading-5 text-amber-100/70">
-                Enter your own API key inside the downloaded desktop app. Keys stay on your PC and are never placed in
-                this public website.
+                Start without a key. To connect, open Web link in the Windows app and enter its code under Connect PC in web mode. Configure optional AI providers in the desktop app.
               </p>
             </div>
           </div>

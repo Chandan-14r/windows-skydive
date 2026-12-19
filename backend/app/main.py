@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.pairing import DesktopBoundary, pairing, router as pairing_router
 from app.api.health import router as health_router
 from app.api.skydive import router as skydive_router
 from app.config import PROJECT_ROOT, settings
@@ -28,6 +29,7 @@ logger = logging.getLogger("windows_skydive")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    pairing.clear()
     init_db()
     reconcile_interrupted_skydive_sessions()
     logger.info("Windows Skydive backend ready.")
@@ -41,7 +43,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="Windows Skydive API",
     description="Open-Source Windows Desktop Autopilot with Live Voice, Rapid App Packs, Zero-Cheat Camera RPS & SHA-256 Merkle Flight Receipts.",
-    version="1.0.3",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -53,6 +55,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.add_middleware(DesktopBoundary)
+app.include_router(pairing_router)
 app.include_router(health_router)
 app.include_router(skydive_router)
 

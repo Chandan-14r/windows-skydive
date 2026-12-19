@@ -4,6 +4,8 @@ export interface UserProfile {
 }
 
 export interface WhatsAppDraftItem {
+  id: string;
+  action: "message" | "voice" | "video" | "comment";
   contact: string;
   recipient: string;
   message: string;

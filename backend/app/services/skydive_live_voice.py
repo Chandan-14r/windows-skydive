@@ -16,6 +16,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from app.config import settings
 from app.db.database import SessionLocal
 from app.services.skydive_engine import (
+    _FAST_WA_CONFIRM_RE,
     _parse_fast_path_intent,
     abort_all_active_sessions,
     capture_preview_jpeg_fast,
@@ -41,10 +42,21 @@ _SYSTEM_PROMPT = (
     "take screenshot (plus 'screenshot and open' or 'screenshot and paste into AntiGravity'), write/ask text in the current window, "
     "open WhatsApp Beta / search a contact / open chat / click 'Voice message' mic / click search 'X' button / draft & confirm messages, "
     "open Microsoft Edge or Chrome and search/open URLs, and play Live Camera Rock-Paper-Scissors ('Play Rock Paper Scissors'). "
+    "For a standalone site name (ChatGPT, Gemini, X, etc.) dispatch 'Open <site>'. Preserve 'open my GitHub repository' "
+    "and named repository requests verbatim. Never turn them into a Google search. Pass search and result clicks "
+    "together, e.g. 'Search for Python and click the first result'. Preserve ordinal or named link commands. "
+    "Treat 'the second one' after a search as 'open the second result'. For next or previous page, "
+    "pass the exact page command. Keep browser, website, repository owner and spoken search terms intact. "
     "SCREEN-FIRST FIDELITY RULE: When the user asks to click/select/follow an element visible on screen (e.g. a YouTube video title, 'Scroll to choose', 'Follow', 'Gemini 4 Hydrogen Extra High', or 'X' button), pass 'Click <exact visible label> on the current window' — NEVER rewrite it into a browser search or open an external app instead! "
     "REMINDER & DELETE RULE: VERITAS CAN set real timed reminders directly via `trigger_skydive_desktop(goal='Set a reminder for <N> minutes: <text>', mode='act')`! When asked to delete selected/highlighted text, pass 'Delete the selected text' (NEVER select all!). "
+    "For scroll, screen click, WhatsApp search, call and YouTube comment commands, dispatch once immediately. "
+    "Keep the exact name, text and direction. A call by name means WhatsApp. Never invent a recipient or text. "
+    "Use 'Call <full name>', 'Video call <full name>', or 'Add a YouTube comment saying <exact text>'. "
+    "When a pending action appears, describe the action and ask for a separate confirmation. Never simulate it "
+    "by clicking Send, Comment or Call or pressing Enter. A tool launch is not a successful result. "
+    "Only say what the returned summary verifies. If incomplete say it is still running. "
     "CRITICAL WHATSAPP DRAFT & CONFIRM RULE: `trigger_skydive_desktop` ONLY types WhatsApp messages as a DRAFT (`Press Enter` is NEVER pressed automatically). "
-    "When a WhatsApp draft is typed (`awaiting_whatsapp_confirm: True`), ALWAYS read back the exact drafted text and recipient clearly to the user and ask them to say 'confirm' to send (NEVER say you already sent it!). "
+    "When a WhatsApp message draft is typed (`awaiting_whatsapp_confirm: True`), ALWAYS read back the exact drafted text and recipient clearly to the user and ask them to say 'confirm' to send (NEVER say you already sent it!). "
     "If the user says 'type hi in WhatsApp chat' or 'write hello in WhatsApp', call `trigger_skydive_desktop` immediately with that exact phrasing so it focuses the WhatsApp compose box cleanly. "
     "As soon as the user says 'confirm', 'yes confirm', 'send it', 'yes send', or 'go ahead', call `trigger_skydive_desktop(goal='confirm', mode='act')` IMMEDIATELY! If they say 'cancel' for a draft OR 'click Cancel on ... popup', call `trigger_skydive_desktop` immediately with that exact instruction. "
     "HONESTY RULE: ALWAYS check the returned `final_summary` from `trigger_skydive_desktop`! If `final_summary` says the screen did not change or no input/delivery confirmation occurred, report that failure honestly to the user — NEVER claim you clicked Cancel or sent a message unless `final_summary` confirms it! "
@@ -92,6 +104,32 @@ _NON_COMMAND_REMARKS = frozenset(
 def _is_non_command_remark(goal: str) -> bool:
     norm = re.sub(r"[.!?,;:\"'`]+", "", " ".join(goal.split())).strip().lower()
     return norm in _NON_COMMAND_REMARKS
+
+
+def _voice_action_goal(proposal: str, words: str) -> str:
+    """Keep sensitive arguments and visible targets bound to the current utterance."""
+    if re.search(r"\b(?:scroll|whats[ '’]?app|call|message|msg|send|comment|click|tap|play|type|visit|search|open|confirm)\b",
+                 f"{proposal} {words}", re.I):
+        return words.strip()
+    return proposal
+
+
+def _direct_transcript(words: str) -> bool:
+    """Only complete, explicit commands may run before a model tool request."""
+    if not re.match(
+        r"^(?:(?:please|hey sky ?dive|now|then|next|can you|could you)[, ]+)*"
+        r"(?:click|tap|play|watch|scroll|confirm|cancel|send|message|type|draft|write|"
+        r"(?:video |voice )?call|(?:open |close )?whats[ '’]?app)\b", words, re.I
+    ):
+        return False
+    parsed = _parse_fast_path_intent(words)
+    if not parsed:
+        return False
+    if parsed["kind"] == "os_skill":
+        return parsed["os_skill"]["skill"] in ("scroll", "scroll_top", "scroll_bottom")
+    return parsed["kind"] in ("screen_click", "youtube_play", "whatsapp_close_media",
+                              "whatsapp_send", "whatsapp_type_active", "whatsapp_call",
+                              "whatsapp_confirm", "social_unclear")
 
 
 def _live_tools_schema():
@@ -207,21 +245,31 @@ def _build_live_connect_candidates(types: Any, voice_name: str = "Puck") -> list
 _recent_voice_dispatches: dict[str, tuple[float, str]] = {}
 
 
+def _voice_dispatch_key(goal: str, mode: str) -> str:
+    key = f"{mode}:{' '.join(goal.lower().split())}"
+    if _FAST_WA_CONFIRM_RE.fullmatch(goal):
+        # "Confirm" for a new recipient is a different command even milliseconds later.
+        key += ":" + (get_pending_whatsapp_draft() or {}).get("id", "")
+    return key
+
+
 def _check_recent_voice_duplicate(goal: str, mode: str, window_sec: float = 2.8) -> str | None:
     """OpenSky repeat-call dedupe: drop identical rapid-fire voice dispatches (e.g. Open Notepad x3)."""
-    norm_key = f"{mode}:{' '.join(goal.lower().split())}"
+    norm_key = _voice_dispatch_key(goal, mode)
     now = time.monotonic()
     for k in list(_recent_voice_dispatches.keys()):
         if now - _recent_voice_dispatches[k][0] > window_sec * 3:
             _recent_voice_dispatches.pop(k, None)
     hit = _recent_voice_dispatches.get(norm_key)
+    if re.match(r"^(?:scroll|click|tap|a little more|a bit more)\b", goal, re.I):
+        window_sec = .16
     if hit and (now - hit[0]) < window_sec:
         return hit[1]
     return None
 
 
 def _record_voice_dispatch(goal: str, mode: str, session_id: str) -> None:
-    norm_key = f"{mode}:{' '.join(goal.lower().split())}"
+    norm_key = _voice_dispatch_key(goal, mode)
     _recent_voice_dispatches[norm_key] = (time.monotonic(), session_id)
 
 
@@ -243,6 +291,9 @@ async def _execute_voice_desktop_trigger(
             "ignored": True,
             "message": "Ignored conversational remark; waiting for an explicit desktop command.",
         }
+
+    if _FAST_WA_CONFIRM_RE.fullmatch(goal) and not get_pending_whatsapp_draft():
+        return {"launched": False, "message": "No pending action. Nothing submitted."}
 
     dup_sid = _check_recent_voice_duplicate(goal, mode)
     if dup_sid:
@@ -279,23 +330,24 @@ async def _execute_voice_desktop_trigger(
 
         # For zero-turn fast-paths (WhatsApp draft/confirm, split-screen, close, direct type),
         # briefly await completion (<=2.0s) so Gemini Live Voice gets the exact real outcome!
-        fast_preview = _parse_fast_path_intent(goal)
+        fast_preview = await asyncio.to_thread(_parse_fast_path_intent, goal)
         final_summary = ""
-        completed_now = False
+        status = "running"
         if fast_preview is not None:
             rt = get_session_runtime(sess.id)
             if rt is not None:
                 try:
-                    await asyncio.wait_for(rt.done_event.wait(), timeout=2.0)
-                    completed_now = True
+                    timeout = 6.0 if fast_preview["kind"] in ("whatsapp_send", "youtube_comment", "whatsapp_call") else 2.0
+                    await asyncio.wait_for(rt.done_event.wait(), timeout=timeout)
                 except asyncio.TimeoutError:
-                    completed_now = False
+                    pass
             with SessionLocal() as db2:
                 from app.db.models import SkydiveSession
 
                 s_done = db2.get(SkydiveSession, sess.id)
-                if s_done and s_done.final_summary:
-                    final_summary = s_done.final_summary
+                if s_done:
+                    status = s_done.status
+                    final_summary = s_done.final_summary or s_done.error_message or ""
 
         pending_draft = get_pending_whatsapp_draft()
         if pending_draft:
@@ -308,13 +360,15 @@ async def _execute_voice_desktop_trigger(
 
         return {
             "launched": True,
-            "completed": completed_now,
+            "completed": status == "completed",
+            "status": status,
             "preempted_previous": preempted,
             "session_id": sess.id,
             "mode": mode,
             "goal": goal,
             "final_summary": final_summary,
-            "awaiting_whatsapp_confirm": bool(pending_draft),
+            "awaiting_whatsapp_confirm": bool(pending_draft and pending_draft["action"] == "message"),
+            "pending_action": pending_draft["action"] if pending_draft else None,
             "whatsapp_draft": pending_draft,
         }
 
@@ -395,8 +449,12 @@ async def handle_skydive_live_websocket(websocket: WebSocket) -> None:
 
             stop_signal = asyncio.Event()
             gemini_send_lock = asyncio.Lock()
+            user_words = ""
+            user_words_at = 0.0
+            user_turn_complete = False
 
             async def _browser_rx_loop() -> None:
+                nonlocal user_words, user_words_at, user_turn_complete
                 try:
                     while not stop_signal.is_set():
                         raw = await websocket.receive_json()
@@ -408,6 +466,9 @@ async def handle_skydive_live_websocket(websocket: WebSocket) -> None:
                                     audio=types.Blob(data=pcm, mime_type="audio/pcm;rate=16000")
                                 )
                         elif mtype == "text" and raw.get("text"):
+                            user_words = str(raw["text"])
+                            user_words_at = time.monotonic()
+                            user_turn_complete = False
                             async with gemini_send_lock:
                                 await live_session.send_realtime_input(text=str(raw["text"]))
                         elif mtype == "audio_end":
@@ -455,8 +516,10 @@ async def handle_skydive_live_websocket(websocket: WebSocket) -> None:
                     stop_signal.set()
 
             async def _gemini_rx_loop() -> None:
+                nonlocal user_words, user_words_at, user_turn_complete
                 saw_output_transcription = False
                 seen_tool_call_ids: set[str] = set()
+                direct_result = None
                 try:
                     while not stop_signal.is_set():
                         async for resp in live_session.receive():
@@ -472,8 +535,24 @@ async def handle_skydive_live_websocket(websocket: WebSocket) -> None:
                                     saw_output_transcription = False
                                     await _ws_send({"type": "interrupted"})
                                 if getattr(sc, "input_transcription", None) and sc.input_transcription.text:
+                                    direct_result = None
+                                    if user_turn_complete or time.monotonic() - user_words_at > 3:
+                                        user_words = ""
+                                    user_words = (user_words + sc.input_transcription.text)[-1500:]
+                                    user_words_at = time.monotonic()
+                                    user_turn_complete = False
                                     await _ws_send(
                                         {"type": "user_transcript", "text": sc.input_transcription.text}
+                                    )
+                                if (getattr(getattr(sc, "input_transcription", None), "finished", False)
+                                        and user_words and not user_turn_complete
+                                        and await asyncio.to_thread(_direct_transcript, user_words.strip())):
+                                    goal = user_words.strip()
+                                    user_words = ""
+                                    user_words_at = 0.0
+                                    direct_result = await _execute_voice_desktop_trigger(
+                                        {"goal": goal, "mode": "act"}, user_id=user_id,
+                                        session_speed_tier=session_speed_tier, ws_send=_ws_send,
                                     )
                                 if getattr(sc, "output_transcription", None) and sc.output_transcription.text:
                                     saw_output_transcription = True
@@ -492,6 +571,7 @@ async def handle_skydive_live_websocket(websocket: WebSocket) -> None:
                                         ):
                                             await _ws_send({"type": "model_transcript", "text": str(part.text)})
                                 if getattr(sc, "turn_complete", False):
+                                    user_turn_complete = True
                                     saw_output_transcription = False
                                     await _ws_send({"type": "turn_complete"})
 
@@ -507,13 +587,31 @@ async def handle_skydive_live_websocket(websocket: WebSocket) -> None:
                                     fname = str(fc.name or "")
                                     fargs = dict(fc.args or {})
                                     res_obj: dict[str, Any] = {"ok": True}
-                                    if fname == "trigger_skydive_desktop":
-                                        res_obj = await _execute_voice_desktop_trigger(
-                                            fargs,
-                                            user_id=user_id,
-                                            session_speed_tier=session_speed_tier,
-                                            ws_send=_ws_send,
-                                        )
+                                    if fname == "trigger_skydive_desktop" and direct_result is not None and not user_words:
+                                        # The model's later request for the same transcript is a receipt only.
+                                        res_obj = direct_result
+                                    elif fname == "trigger_skydive_desktop":
+                                        words = user_words.strip() if time.monotonic() - user_words_at < 12 else ""
+                                        goal = _voice_action_goal(str(fargs.get("goal", "")).strip(), words)
+                                        fargs["goal"] = goal
+                                        approval = _FAST_WA_CONFIRM_RE.fullmatch(words)
+                                        if approval and get_pending_whatsapp_draft():
+                                            fargs = {"goal": words, "mode": "act"}
+                                        if get_pending_whatsapp_draft() and not approval and (
+                                            _FAST_WA_CONFIRM_RE.fullmatch(goal)
+                                            or re.match(r"^(?:confirm|send it|post it)\b", goal, re.I)
+                                        ):
+                                            res_obj = {"launched": False, "message": "No clear user confirmation. Ask for confirm or use the dashboard button."}
+                                        else:
+                                            user_words = ""
+                                            user_words_at = 0.0
+                                            user_turn_complete = False
+                                            res_obj = await _execute_voice_desktop_trigger(
+                                                fargs,
+                                                user_id=user_id,
+                                                session_speed_tier=session_speed_tier,
+                                                ws_send=_ws_send,
+                                            )
                                     elif fname == "verify_claim_in_vault":
                                         res_obj = {"found": False, "message": "Standalone Skydive mode (no local RAG vault connected)."}
                                     elif fname == "abort_skydive_desktop":

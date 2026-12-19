@@ -1009,7 +1009,7 @@ def list_open_windows_sync(limit: int = 12) -> list[dict[str, Any]]:
     return combined[:limit]
 
 
-def _build_uia_condition_and_cache(uia: ctypes.c_void_p) -> tuple[ctypes.c_void_p | None, ctypes.c_void_p | None]:
+def _build_uia_condition_and_cache(uia: ctypes.c_void_p, browser_links: bool = False) -> tuple[ctypes.c_void_p | None, ctypes.c_void_p | None]:
     uv = _vtbl(uia.value)
     create_prop = ctypes.WINFUNCTYPE(
         ctypes.c_long, ctypes.c_void_p, ctypes.c_int, _VARIANT, ctypes.POINTER(ctypes.c_void_p)
@@ -1022,7 +1022,8 @@ def _build_uia_condition_and_cache(uia: ctypes.c_void_p) -> tuple[ctypes.c_void_
     )(uv[28])
 
     type_conds: list[int] = []
-    for ct_id in _UIA_CONTROL_TYPES:
+    # Limit ValueProperty collection to link scans. Never cache text input values.
+    for ct_id in ((50005, 50030) if browser_links else _UIA_CONTROL_TYPES):
         v = _VARIANT()
         v.vt = 3  # VT_I4
         v.val = ct_id
@@ -1076,7 +1077,51 @@ def _build_uia_condition_and_cache(uia: ctypes.c_void_p) -> tuple[ctypes.c_void_
     ):
         add_prop(cr, pid)
 
+    if browser_links:
+        add_prop(cr, 30045)  # UIA_ValueValuePropertyId
     return ctypes.c_void_p(final_cond), cr
+
+
+def _cached_link_destination(el_ptr: int) -> str:
+    value = _VARIANT()
+    get_cached = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(_VARIANT)
+    )(_vtbl(el_ptr)[12])
+    try:
+        if get_cached(ctypes.c_void_p(el_ptr), 30045, ctypes.byref(value)) == 0 and value.vt == 8 and value.val:
+            return ctypes.wstring_at(value.val)
+        return ""
+    finally:
+        ctypes.windll.oleaut32.VariantClear(ctypes.byref(value))
+
+
+def _editor_text(el_ptr: int) -> str | None:
+    """Read a specific compose field using ValuePattern or TextPattern, never the clipboard."""
+    el = ctypes.c_void_p(el_ptr)
+    value = _VARIANT()
+    current = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int,
+                                 ctypes.POINTER(_VARIANT))(_vtbl(el)[10])
+    try:
+        if current(el, 30045, ctypes.byref(value)) == 0 and value.vt == 8:
+            content = ctypes.wstring_at(value.val) if value.val else ""
+            return content if content.strip() else ""
+    finally:
+        ctypes.windll.oleaut32.VariantClear(ctypes.byref(value))
+    pattern, document, text = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    get_ptr = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+    get_arg = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+    try:
+        if get_arg(_vtbl(el)[16])(el, 10014, ctypes.byref(pattern)) or not pattern.value:
+            return None
+        if get_ptr(_vtbl(pattern)[7])(pattern, ctypes.byref(document)) or not document.value:
+            return None
+        if not get_arg(_vtbl(document)[12])(document, 2048, ctypes.byref(text)):
+            content = _read_and_free_bstr(text.value).rstrip("\r\n")
+            return content if content.strip() else ""
+        return None
+    finally:
+        _com_release(document.value)
+        _com_release(pattern.value)
 
 
 def _extract_cached_element(
@@ -1085,6 +1130,8 @@ def _extract_cached_element(
     screen_w: int,
     screen_h: int,
     force_focused: bool = False,
+    action_fields: bool = False,
+    allow_text: bool = False,
 ) -> dict[str, Any] | None:
     ev = _vtbl(el_ptr)
     ct = ctypes.c_int(0)
@@ -1098,6 +1145,8 @@ def _extract_cached_element(
     if ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(ev[53])(el, ctypes.byref(ct)) != 0:
         return None
     type_info = _UIA_CONTROL_TYPES.get(ct.value)
+    if type_info is None and allow_text:
+        type_info = {50020: ("text", False), 50026: ("group", False)}.get(ct.value)
     if type_info is None:
         return None
     ctrl_label, is_editable = type_info
@@ -1119,7 +1168,9 @@ def _extract_cached_element(
     ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(ev[58])(el, ctypes.byref(kf))
     ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(ev[61])(el, ctypes.byref(aid))
 
-    name = " ".join(_read_and_free_bstr(nm.value).split()).strip()[:80]
+    name = " ".join(_read_and_free_bstr(nm.value).split()).strip()
+    if not allow_text:
+        name = name[:80]
     auto_id = " ".join(_read_and_free_bstr(aid.value).split()).strip()[:48]
     if ctrl_label == "document" and (auto_id.lower() == "rootwebarea" or name.lower() == "rootwebarea"):
         return None
@@ -1135,7 +1186,22 @@ def _extract_cached_element(
     x2 = max(x1, _norm_coord(rc.right, screen_w))
     y2 = max(y1, _norm_coord(rc.bottom, screen_h))
 
+    extra = {}
+    if action_fields and ctrl_label in ("edit", "combobox") and re.match(
+        r"^(?:type a message\b|message$|add a (?:public )?comment|comment$|contenteditable-root$|address (?:bar|and search bar))",
+        name or auto_id, re.I
+    ):
+        # UIA_CurrentIsPassword must explicitly be false before reading a field.
+        password = _VARIANT()
+        current = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int,
+                                     ctypes.POINTER(_VARIANT))(ev[10])
+        try:
+            if current(el, 30019, ctypes.byref(password)) == 0 and password.vt == 11 and not password.val:
+                extra["value"] = _editor_text(el_ptr)
+        finally:
+            ctypes.windll.oleaut32.VariantClear(ctypes.byref(password))
     return {
+        **extra,
         "name": name or (auto_id or "Text input"),
         "control_type": ctrl_label,
         "source": source,
@@ -1149,12 +1215,337 @@ def _extract_cached_element(
     }
 
 
+def _document_matches(scope, condition, cache, screen_w: int, screen_h: int, *,
+                      read_fields: bool = False) -> list[dict] | None:
+    """Read all matching buttons and editors from a single WebView snapshot."""
+    matches = ctypes.c_void_p()
+    try:
+        find_all = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+        )(_vtbl(scope.value)[8])
+        if find_all(scope, 4, condition, cache, ctypes.byref(matches)) or not matches.value:
+            return None
+        count = ctypes.c_int()
+        methods = _vtbl(matches.value)
+        if ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(
+                methods[3])(matches, ctypes.byref(count)) or count.value > 64:
+            return None
+        get_element = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
+        )(methods[4])
+        rows = []
+        for i in range(count.value):
+            element = ctypes.c_void_p()
+            if get_element(matches, i, ctypes.byref(element)) or not element.value:
+                return None
+            try:
+                item = _extract_cached_element(element.value, "foreground", screen_w, screen_h,
+                                               action_fields=read_fields, allow_text=True)
+                if item:
+                    rows.append(dict(item, in_document=True))
+            finally:
+                _com_release(element.value)
+        return rows
+    finally:
+        _com_release(matches.value)
+
+
+def find_uia_control_fast_sync(
+    hwnd: int,
+    *,
+    name: str | tuple[str, ...] = "",
+    contains: bool = False,
+    in_document: bool = False,
+    control_type_id: int | tuple[int, ...] | None = None,
+    focused: bool | None = None,
+    read_value: bool = False,
+    within_panel: bool = False,
+    include_editors: bool = False,
+    all_matches: bool = False,
+    partial_labels: tuple[str, ...] = (),
+) -> dict[str, Any] | list[dict] | None:
+    """Find a control or the named buttons and editors of a single document."""
+    if os.name != "nt" or not hwnd or (not name and control_type_id is None):
+        return None
+    _ensure_dpi_awareness()
+    screen_w, screen_h = _get_screen_metrics()
+    with _com_context():
+        ole32 = ctypes.windll.ole32
+        oleaut32 = ctypes.windll.oleaut32
+        oleaut32.SysAllocString.argtypes = [ctypes.c_wchar_p]
+        oleaut32.SysAllocString.restype = ctypes.c_void_p
+        uia, root, hit = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+        document, doc_cond = ctypes.c_void_p(), ctypes.c_void_p()
+        conds: list[ctypes.c_void_p] = []
+        cache = None
+        cache_cond = None
+        try:
+            if ole32.CoCreateInstance(
+                ctypes.byref(_CLSID_CUI_AUTOMATION), None, 1,
+                ctypes.byref(_IID_IUI_AUTOMATION), ctypes.byref(uia),
+            ) != 0 or not uia.value:
+                return None
+            cache_cond, cache = _build_uia_condition_and_cache(uia)
+            if not cache:
+                return None
+            uv = _vtbl(uia.value)
+            create_prop = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_int, _VARIANT,
+                ctypes.POINTER(ctypes.c_void_p),
+            )(uv[23])
+            create_prop_ex = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_int, _VARIANT, ctypes.c_int,
+                ctypes.POINTER(ctypes.c_void_p),
+            )(uv[24])
+            create_and = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            )(uv[25])
+            create_or = type(create_and)(uv[28])
+
+            def combine_last(operation):
+                combined = ctypes.c_void_p()
+                if operation(uia, *conds[-2:], ctypes.byref(combined)) or not combined.value:
+                    return False
+                for part in conds[-2:]:
+                    _com_release(part.value)
+                conds[-2:] = [combined]
+                return True
+
+            names = (name,) if isinstance(name, str) else name
+            for label in (*names, *partial_labels):
+                if not label:
+                    continue
+                value = _VARIANT()
+                value.vt = 8
+                value.val = oleaut32.SysAllocString(label)
+                c = ctypes.c_void_p()
+                try:
+                    hr = create_prop_ex(
+                        uia, _UIA_PROP_NAME, value, 3 if contains or label in partial_labels else 1, ctypes.byref(c)
+                    )
+                finally:
+                    oleaut32.VariantClear(ctypes.byref(value))
+                if hr != 0 or not c.value:
+                    return None
+                conds.append(c)
+                if len(conds) == 2 and not combine_last(create_or):
+                    return None
+            if control_type_id is not None:
+                roles = control_type_id if isinstance(control_type_id, tuple) else (control_type_id,)
+                for index, role in enumerate(roles):
+                    value = _VARIANT()
+                    value.vt, value.val = 3, role
+                    c = ctypes.c_void_p()
+                    if create_prop(uia, _UIA_PROP_CONTROL_TYPE, value, ctypes.byref(c)) != 0 or not c.value:
+                        return None
+                    conds.append(c)
+                    if index and not combine_last(create_or):
+                        return None
+            if include_editors:
+                if not in_document or len(conds) != 2 or not combine_last(create_and):
+                    return None
+                edit = ctypes.c_void_p()
+                value = _VARIANT()
+                value.vt, value.val = 3, 50004
+                if create_prop(uia, _UIA_PROP_CONTROL_TYPE, value, ctypes.byref(edit)) or not edit.value:
+                    return None
+                conds.append(edit)
+                if not combine_last(create_or):
+                    return None
+            if focused is not None:
+                value = _VARIANT()
+                value.vt, value.val = 11, int(focused)
+                c = ctypes.c_void_p()
+                if create_prop(uia, _UIA_PROP_HAS_FOCUS, value, ctypes.byref(c)) != 0 or not c.value:
+                    return None
+                conds.append(c)
+            value = _VARIANT()
+            value.vt, value.val = 11, 0
+            c = ctypes.c_void_p()
+            if create_prop(uia, _UIA_PROP_IS_OFFSCREEN, value, ctypes.byref(c)) == 0 and c.value:
+                conds.append(c)
+            while len(conds) > 1:
+                if not combine_last(create_and):
+                    return None
+            element_from_hwnd = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            )(uv[6])
+            # A Chromium renderer can itself be the document. A browser window
+            # can also contain hidden documents ahead of the active WebView.
+            surface = (_visible_renderer(hwnd) or hwnd) if in_document else hwnd
+            if element_from_hwnd(uia, ctypes.c_void_p(surface), ctypes.byref(root)) != 0 or not root.value:
+                return None
+            find_first = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+            )(_vtbl(root.value)[7])
+            scope = root
+            if in_document:
+                # Restrict generic Close/X buttons to the WebView, excluding the window caption.
+                value = _VARIANT()
+                value.vt, value.val = 3, 50030
+                if create_prop(uia, _UIA_PROP_CONTROL_TYPE, value, ctypes.byref(doc_cond)) != 0 or not doc_cond.value:
+                    return None
+                visible = ctypes.c_void_p()
+                visible_doc = ctypes.c_void_p()
+                try:
+                    value.vt, value.val = 11, 0
+                    if (create_prop(uia, _UIA_PROP_IS_OFFSCREEN, value, ctypes.byref(visible)) or not visible.value
+                            or create_and(uia, doc_cond, visible, ctypes.byref(visible_doc)) or not visible_doc.value
+                            or find_first(root, 5, visible_doc, cache, ctypes.byref(document)) or not document.value):
+                        return None
+                finally:
+                    _com_release(visible_doc.value)
+                    _com_release(visible.value)
+                scope = document
+                find_first = type(find_first)(_vtbl(scope.value)[7])
+            if include_editors or all_matches:
+                return _document_matches(scope, conds[0], cache, screen_w, screen_h, read_fields=include_editors)
+            if find_first(scope, 4, conds[0], cache, ctypes.byref(hit)) != 0 or not hit.value:
+                return None
+            item = _extract_cached_element(
+                hit.value, "foreground", screen_w, screen_h, allow_text=True
+            )
+            if item and in_document:
+                item["in_document"] = True
+            if item and within_panel:
+                window = _RECT()
+                if not ctypes.windll.user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(window)):
+                    return None
+                window_width = window.right - window.left
+                window_height = window.bottom - window.top
+                walker = ctypes.c_void_p()
+                ancestors: list[int] = []
+                try:
+                    get_walker = ctypes.WINFUNCTYPE(
+                        ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+                    )(uv[14])
+                    if get_walker(uia, ctypes.byref(walker)) != 0 or not walker.value:
+                        return None
+                    get_parent = ctypes.WINFUNCTYPE(
+                        ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.POINTER(ctypes.c_void_p),
+                    )(_vtbl(walker.value)[9])
+                    current, panel = hit, None
+                    for _ in range(7):
+                        parent = ctypes.c_void_p()
+                        if get_parent(walker, current, cache, ctypes.byref(parent)) != 0 or not parent.value:
+                            break
+                        ancestors.append(parent.value)
+                        rect = _RECT()
+                        ctypes.WINFUNCTYPE(
+                            ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_RECT),
+                        )(_vtbl(parent.value)[75])(parent, ctypes.byref(rect))
+                        if (window.left - 8 <= rect.left < window.left + window_width * .5
+                                and rect.right <= window.right + 8 and rect.bottom - rect.top > window_height * .5):
+                            panel = parent
+                            break
+                        current = parent
+                    if not panel:
+                        return None
+                    return _document_matches(panel, conds[0], cache, screen_w, screen_h)
+                finally:
+                    for ptr in reversed(ancestors):
+                        _com_release(ptr)
+                    if walker.value:
+                        _com_release(walker.value)
+            if item and read_value and item["editable"]:
+                password = _VARIANT()
+                get_current = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.c_int,
+                    ctypes.POINTER(_VARIANT),
+                )(_vtbl(hit.value)[10])
+                try:
+                    if get_current(hit, 30019, ctypes.byref(password)) == 0 and password.vt == 11 and not password.val:
+                        item["value"] = _editor_text(hit.value)
+                finally:
+                    oleaut32.VariantClear(ctypes.byref(password))
+            return item
+        finally:
+            for ptr in (hit, document, doc_cond, root, *conds, cache, cache_cond, uia):
+                if ptr and ptr.value:
+                    _com_release(ptr.value)
+
+
+_whatsapp_lookup_slots = threading.BoundedSemaphore(8)
+
+
+def capture_whatsapp_controls_fast_sync(
+    hwnd: int, stage: str, contact: str = "", call_kind: str = "", *, timeout_sec: float = 1.35
+) -> list[dict[str, Any]]:
+    """Query the small set of stage controls concurrently under one deadline."""
+    queries: list[dict[str, Any]] = []
+    def add(**lookup: Any) -> None:
+        # WhatsApp Beta exposes its app controls inside a WebView document.
+        # Starting there also avoids scanning unrelated window descendants on a miss.
+        queries.append(dict(in_document=True, **lookup))
+    if stage == "named" and contact:
+        add(name=contact, contains=True, all_matches=True)
+    if stage == "mic":
+        add(name=("Voice message", "Voice note", "Microphone", "Mic", "Send", "Send message"),
+            contains=True, control_type_id=(50000, 50023, 50011), all_matches=True)
+    if stage in ("search", "new_chat", "new_row"):
+        add(control_type_id=50004, read_value=True)
+    if stage == "new_chat":
+        add(name="Back", control_type_id=50000)
+    if stage in ("viewer", "basic", "submit", "call", "editor", "recipient"):
+        # One provider traversal also prevents mixing an old recipient and a new
+        # Send button across separate snapshots when changing chats.
+        labels = ("Close", "X", "×", "✕", "Close media", "Close media viewer",
+                  "Close media preview", "Close photo", "Close image", "Close PDF",
+                  "Close document", "Close attachment", "Close PDF viewer", "Close photo viewer")
+        if stage == "basic":
+            labels += ("New chat", "Back")
+        elif stage == "viewer":
+            labels += ("Zoom in", "Zoom out", "Rotate", "Download", "Next page", "Previous page")
+        elif stage == "submit":
+            labels += ("Send", "Send message")
+        elif stage == "call":
+            labels += ("Video call",) if call_kind == "video" else ("Voice call", "Audio call")
+        add(name=labels, control_type_id=50000, include_editors=True,
+            partial_labels=("contact info", "group info", "profile details", "view profile"))
+    if stage == "new_row" and contact:
+        # Keep all matching roles together so a duplicate in a slower role can't
+        # be missed. contact_row checks the full name and rejects ambiguity.
+        add(name=contact, contains=True, control_type_id=(50029, 50007, 50000), within_panel=True)
+    results: list[dict[str, Any] | list[dict] | None] = [None] * len(queries)
+    finished = [threading.Event() for _ in queries]
+    deadline = time.monotonic() + max(0, timeout_sec)
+    for index, lookup in enumerate(queries):
+        if not _whatsapp_lookup_slots.acquire(blocking=False):
+            finished[index].set()
+            continue
+        def run_query(i: int = index, args: dict[str, Any] = lookup) -> None:
+            try:
+                results[i] = find_uia_control_fast_sync(hwnd, **args)
+            except Exception as exc:
+                logger.debug("WhatsApp UIA lookup failed (%s)", type(exc).__name__)
+            finally:
+                _whatsapp_lookup_slots.release()
+                finished[i].set()
+        threading.Thread(target=run_query, name="skydive-wa-target", daemon=True).start()
+    for event in finished:
+        event.wait(max(0.0, deadline - time.monotonic()))
+
+    out: list[dict[str, Any]] = []
+    for item, event in zip(results, finished):
+        if not event.is_set() or not item:
+            continue
+        out.extend(item if isinstance(item, list) else [item])
+    return out
+
+
 def _scan_hwnd_uia(
     hwnd: int,
     source: str,
     screen_w: int,
     screen_h: int,
     max_scan: int = 80,
+    browser_links: bool = False,
+    action_fields: bool = False,
 ) -> list[dict[str, Any]]:
     if not hwnd:
         return []
@@ -1176,20 +1567,20 @@ def _scan_hwnd_uia(
         root_el = ctypes.c_void_p()
         arr = ctypes.c_void_p()
         try:
-            cond, cr = _build_uia_condition_and_cache(uia)
+            cond, cr = _build_uia_condition_and_cache(uia, browser_links)
             if not cond or not cr:
                 return []
             uv = _vtbl(uia.value)
 
             # Capture current focused element first if scanning foreground
-            if source == "foreground":
+            if source == "foreground" and not browser_links:
                 focused_el = ctypes.c_void_p()
                 get_focused_bc = ctypes.WINFUNCTYPE(
                     ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
                 )(uv[12])
                 if get_focused_bc(uia, cr, ctypes.byref(focused_el)) == 0 and focused_el.value:
                     try:
-                        item = _extract_cached_element(focused_el.value, "foreground", screen_w, screen_h, force_focused=True)
+                        item = _extract_cached_element(focused_el.value, "foreground", screen_w, screen_h, force_focused=True, action_fields=action_fields)
                         if item:
                             out.append(item)
                     finally:
@@ -1233,7 +1624,7 @@ def _scan_hwnd_uia(
                 ch = ctypes.c_void_p()
                 if get_el(arr, idx, ctypes.byref(ch)) == 0 and ch.value:
                     try:
-                        item = _extract_cached_element(ch.value, source, screen_w, screen_h)
+                        item = _extract_cached_element(ch.value, source, screen_w, screen_h, action_fields=action_fields)
                         if item:
                             key = (
                                 item["norm_x"] // 4,
@@ -1243,6 +1634,8 @@ def _scan_hwnd_uia(
                             )
                             if key not in seen_keys:
                                 seen_keys.add(key)
+                                if browser_links and item["control_type"] == "hyperlink":
+                                    item["href"] = _cached_link_destination(ch.value)
                                 out.append(item)
                                 if len(out) >= unique_limit:
                                     break
@@ -1259,11 +1652,41 @@ def _scan_hwnd_uia(
     return out
 
 
-def _collect_uia_controls_worker(max_items: int, outer_deadline: float) -> list[dict[str, Any]]:
+def _visible_renderer(hwnd: int) -> int:
+    """Resolve one visible Chromium content surface, excluding toolbar and hidden tabs."""
+    if not hwnd:
+        return 0
+    user32 = ctypes.windll.user32
+    matches = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def visit(child, _):
+        name = ctypes.create_unicode_buffer(100)
+        user32.GetClassNameW(wintypes.HWND(child), name, len(name))
+        if name.value == "Chrome_RenderWidgetHostHWND" and user32.IsWindowVisible(wintypes.HWND(child)):
+            matches.append(child)
+        return len(matches) < 2
+
+    user32.EnumChildWindows(wintypes.HWND(hwnd), visit, 0)
+    return matches[0] if len(matches) == 1 else 0
+
+
+def _collect_uia_controls_worker(max_items: int, outer_deadline: float, browser_links: bool = False,
+                                 action_fields: bool = False, foreground_only: bool = False) -> list[dict[str, Any]]:
     _ensure_dpi_awareness()
     screen_w, screen_h = _get_screen_metrics()
     user32 = ctypes.windll.user32
     fg_hwnd = int(user32.GetForegroundWindow() or 0)
+    if action_fields:
+        return _scan_hwnd_uia(fg_hwnd, "foreground", screen_w, screen_h, max_scan=2400, action_fields=True)[:max_items]
+    if browser_links or foreground_only:
+        renderer = _visible_renderer(fg_hwnd)
+        items = _scan_hwnd_uia(renderer or fg_hwnd, "foreground", screen_w, screen_h,
+                               max_scan=2400, browser_links=browser_links)
+        if renderer and not items and time.monotonic() < outer_deadline:
+            items = _scan_hwnd_uia(fg_hwnd, "foreground", screen_w, screen_h,
+                                   max_scan=2400, browser_links=browser_links)
+        return items[:max_items]
     tray_hwnd = int(user32.FindWindowW("Shell_TrayWnd", None) or 0)
 
     fg_items: list[dict[str, Any]] = []
@@ -1352,7 +1775,8 @@ def _collect_uia_controls_worker(max_items: int, outer_deadline: float) -> list[
     return deduped
 
 
-def capture_uia_controls_sync(max_items: int = 24, timeout_sec: float = 1.3) -> list[dict[str, Any]]:
+def capture_uia_controls_sync(max_items: int = 24, timeout_sec: float = 1.3, *, browser_links: bool = False,
+                              action_fields: bool = False, foreground_only: bool = False) -> list[dict[str, Any]]:
     """Bounded UIA snapshot of foreground editable/clickable controls and Shell_TrayWnd taskbar buttons."""
     if os.name != "nt" or max_items <= 0 or timeout_sec <= 0:
         return []
@@ -1363,7 +1787,9 @@ def capture_uia_controls_sync(max_items: int = 24, timeout_sec: float = 1.3) -> 
 
     def _outer() -> None:
         try:
-            res = _collect_uia_controls_worker(max_items=max_items, outer_deadline=outer_deadline)
+            res = _collect_uia_controls_worker(max_items=max_items, outer_deadline=outer_deadline,
+                                               browser_links=browser_links, action_fields=action_fields,
+                                               foreground_only=foreground_only)
             result_box.append(res)
         except Exception as exc:
             logger.debug("UIA snapshot worker failed: %s", exc)

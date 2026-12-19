@@ -1,6 +1,6 @@
 [project]
 name = "windows-skydive-backend"
-version = "1.0.3"
+version = "1.1.0"
 description = "Open-source Windows Desktop Autopilot with Live Voice, App Packs & Zero-Cheat Camera RPS"
 requires-python = ">=3.11"
 

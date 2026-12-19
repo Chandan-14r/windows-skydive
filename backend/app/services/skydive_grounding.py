@@ -216,72 +216,81 @@ def _score_target_match(candidate_name: str, query: str) -> float:
     return 0.0
 
 
-def find_screen_target_sync(
-    query: str,
-    image_bytes: bytes,
-    screen_w: int,
-    screen_h: int,
-    *,
-    allow_taskbar: bool = False,
-    prefer_exact_button: bool = False,
-) -> dict[str, Any] | None:
-    """Screen-First Grounding: locate visible UIA or RapidOCR target text on active/visible windows."""
-    fg = skydive_win32.get_foreground_window_info()
-    uia = skydive_perception.capture_uia_controls_sync(max_items=96, timeout_sec=0.70)
-    ocr_fg = _run_selective_ocr_boxes(
-        image_bytes,
-        screen_w,
-        screen_h,
-        fg_rect=fg.get("rect") if isinstance(fg.get("rect"), dict) else None,
-        max_boxes=52,
-    )
-
-    candidates: list[dict[str, Any]] = []
-    for item in uia:
-        if not allow_taskbar and item.get("source") == "taskbar":
-            continue
-        candidates.append(item)
-    candidates.extend(ocr_fg)
-
-    # Fallback to full visible screen RapidOCR whenever foreground window OCR + UIA missed strong match
-    # (critical for in-app modal dialogs such as WhatsApp Beta 'This file may be harmful' -> Cancel/Continue popup!)
-    if image_bytes:
-        best_pre = max((_score_target_match(str(c.get("name") or ""), query) for c in candidates), default=0.0)
-        fg_title_low = str(fg.get("title") or "").lower()
-        is_veritas_fg = "veritas" in fg_title_low or "127.0.0.1:5173" in fg_title_low or "localhost:5173" in fg_title_low
-        if is_veritas_fg or best_pre < 0.80:
-            full_ocr = _run_selective_ocr_boxes(image_bytes, screen_w, screen_h, fg_rect=None, max_boxes=64)
-            candidates.extend(full_ocr)
-
-    best_score = 0.0
-    best_item: dict[str, Any] | None = None
-    for cand in candidates:
-        name = str(cand.get("name") or "").strip()
-        if not name:
-            continue
-        sc = _score_target_match(name, query)
-        if sc < 0.72:
-            continue
-        ctype = str(cand.get("control_type") or "").lower()
-        if prefer_exact_button and ctype in ("button", "hyperlink", "menuitem", "tabitem"):
-            sc += 0.05
-        if prefer_exact_button and name.lower() == query.strip().lower():
-            sc += 0.03
-        if cand.get("source") == "foreground":
-            sc += 0.02
-        if sc > best_score:
-            best_score = sc
-            best_item = cand
-    if best_item is None:
+def choose_screen_target(items: list[dict], query: str) -> dict | None:
+    """Return only a unique visible label. Never infer a target from the closest spelling."""
+    def normalize(text):
+        return " ".join(re.findall(r"\w+|[+#]", text.casefold()))
+    key = normalize(query)
+    if not key:
         return None
-    return {
-        "name": str(best_item.get("name") or query),
-        "norm_x": int(best_item.get("norm_x") or 500),
-        "norm_y": int(best_item.get("norm_y") or 500),
-        "source": str(best_item.get("source") or "screen"),
-        "control_type": str(best_item.get("control_type") or "control"),
-        "score": round(best_score, 3),
-    }
+    ranked = []
+    for item in items:
+        if item.get("source") == "rapidocr" and item.get("score", 0) < .85:
+            continue
+        if not item.get("enabled", True) or item.get("control_type") == "document":
+            continue
+        name = normalize(item.get("name", ""))
+        if not name or not 0 < item["norm_x"] < 999 or not 0 < item["norm_y"] < 999:
+            continue
+        if name == key:
+            score = 1.0
+        elif re.fullmatch(re.escape(key) + r" \d+", name):
+            score = .95
+        elif len(key) >= 3 and name.startswith(key + " "):
+            score = .85
+        else:
+            continue
+        ranked.append((score, item))
+    if not ranked:
+        return None
+    best = max(score for score, _ in ranked)
+    matches = [item for score, item in ranked if score == best]
+    if len(matches) != 1:
+        return {"ambiguous": True}
+    return {**matches[0], "score": best}
+
+
+def verified_model_target(items: list[dict], x, y, *, typing: bool = False) -> dict | None:
+    """Resolve a planner suggestion against the currently visible foreground controls."""
+    visible = [c for c in items if c.get("source") == "foreground" and c.get("enabled", True)
+               and c.get("name") and c.get("control_type") != "document"
+               and (not typing or c.get("editable"))]
+    if x is None and y is None and typing:
+        matches = [c for c in visible if c.get("focused")]
+    elif isinstance(x, (float, int)) and isinstance(y, (float, int)) and 0 < x < 999 and 0 < y < 999:
+        matches = [c for c in visible if abs(x - c["norm_x"]) <= 4 and abs(y - c["norm_y"]) <= 4]
+        if not matches:
+            for c in visible:
+                bounds = c.get("norm_bounds")
+                if bounds and bounds[0] < x < bounds[2] and bounds[1] < y < bounds[3]:
+                    matches.append(c)
+    else:
+        return None
+    if len(matches) != 1:
+        return None
+    hit = matches[0]
+    if sum(c["name"].casefold() == hit["name"].casefold() and c.get("control_type") == hit.get("control_type")
+           for c in visible) != 1:
+        return None
+    return hit
+
+
+def find_screen_target_sync(query: str, image_bytes: bytes, screen_w: int, screen_h: int,
+                            *, allow_taskbar: bool = False) -> dict | None:
+    if not image_bytes:
+        items = skydive_perception.capture_uia_controls_sync(max_items=168, timeout_sec=.8,
+                                                              foreground_only=not allow_taskbar)
+        hit = choose_screen_target([i for i in items if allow_taskbar or i["source"] == "foreground"], query)
+        if not hit and not allow_taskbar and any(i.get("control_type") == "hyperlink" for i in items):
+            # Chrome's tab strip and toolbar live outside the renderer.
+            controls = skydive_perception.capture_uia_controls_sync(max_items=168, timeout_sec=.65)
+            hit = choose_screen_target([i for i in controls if i["source"] == "foreground"], query)
+        return hit
+    fg = skydive_win32.get_foreground_window_info()
+    boxes = _run_selective_ocr_boxes(image_bytes, screen_w, screen_h,
+                                     fg_rect=None if allow_taskbar else fg.get("rect"), max_boxes=64)
+    hit = choose_screen_target(boxes, query)
+    return hit if hit and hit.get("score") == 1 else None
 
 
 def find_search_clear_x_sync(screen_w: int, screen_h: int) -> dict[str, Any] | None:

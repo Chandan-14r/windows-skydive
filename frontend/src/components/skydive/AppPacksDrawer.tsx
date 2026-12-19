@@ -12,6 +12,8 @@ import {
   X,
 } from "lucide-react";
 import { useMemo, useState } from "react";
+import {connected, hosted} from "../../hosting";
+import {webAction} from "../../lib/webCommands";
 import { api } from "../../lib/api";
 import type { SkydiveAppPack, SkydiveCatalogItem, SkydiveCatalogResponse } from "../../lib/types";
 
@@ -42,6 +44,7 @@ export function AppPacksDrawer({
   onRunGoal,
   onFillGoal,
 }: AppPacksDrawerProps) {
+  const web = hosted && !connected();
   const prefersReducedMotion = useReducedMotion();
   const [tab, setTab] = useState<"packs" | "installed" | "windows">("packs");
   const [filter, setFilter] = useState("");
@@ -120,7 +123,7 @@ export function AppPacksDrawer({
   return (
     <AnimatePresence>
       {open && (
-        <div className="fixed inset-0 z-[70] flex justify-end">
+        <div role="dialog" aria-modal="true" aria-label="App packs" className="fixed inset-0 z-[70] flex justify-end">
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
@@ -134,7 +137,7 @@ export function AppPacksDrawer({
             animate={{ opacity: 1, transform: "translateX(0px)" }}
             exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, transform: "translateX(24px)" }}
             transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
-            className="relative z-10 w-full max-w-md h-full border-l border-white/10 bg-[#0b0e15] text-slate-100 flex flex-col shadow-[-24px_0_70px_rgba(0,0,0,0.65)]"
+            className="relative z-10 w-full max-w-md h-full border-l border-white/10 bg-[#0c152e] text-slate-100 flex flex-col shadow-[-24px_0_70px_rgba(0,0,0,0.65)]"
           >
             {/* Header */}
             <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between gap-2">
@@ -144,17 +147,17 @@ export function AppPacksDrawer({
                 </div>
                 <div>
                   <h3 className="text-sm font-semibold text-white tracking-tight">
-                    App Integrations &amp; Catalog
+                    {web ? "Command library" : "App packs & Windows apps"}
                   </h3>
                   <p className="text-[11px] text-slate-400">
-                    {packs.length} JSON App Packs · {catalog?.count ?? 0} Windows Apps
+                    {packs.length} app packs · {web ? "PC actions require a connection" : (catalog?.count ?? 0) + " Windows apps"}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={onClose}
-                aria-label="Close App Integrations Drawer"
+                autoFocus aria-label="Close App packs"
                 className="btn-press rounded-full p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
               >
                 <X className="h-4 w-4" />
@@ -170,11 +173,11 @@ export function AppPacksDrawer({
                     { id: "installed", label: `All Apps (${catalog?.apps.length ?? 0})` },
                     { id: "windows", label: `Open (${catalog?.open_windows.length ?? 0})` },
                   ] as const
-                ).map((t) => (
+                ).filter(t=>!web || t.id==="packs").map((t) => (
                   <button
                     key={t.id}
                     type="button"
-                    onClick={() => setTab(t.id)}
+                    onClick={() => {setTab(t.id);setFilter("");}}
                     className={`btn-press flex-1 rounded-full px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
                       tab === t.id ? "bg-emerald-500 text-black font-semibold" : "text-slate-400 hover:text-white"
                     }`}
@@ -191,11 +194,11 @@ export function AppPacksDrawer({
                 <>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
-                      Drop-in App Integrations
+                      {web ? "Search by app or action" : "App integrations"}
                     </span>
                     <button
                       type="button"
-                      onClick={() => setAddingPack((v) => !v)}
+                      hidden={hosted} style={hosted ? {display:"none"} : undefined} onClick={() => setAddingPack((v) => !v)}
                       className="btn-press inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/12 hover:bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300"
                     >
                       <Plus className="h-3 w-3" />
@@ -280,7 +283,8 @@ export function AppPacksDrawer({
                     </form>
                   )}
 
-                  {packs.map((pack) => (
+                  <input aria-label="Search App Packs" className="w-full bg-slate-950 rounded-xl p-3 text-sm" placeholder="Search apps or commands" value={filter} onChange={e=>setFilter(e.target.value)}/>
+                  {packs.filter(p => [p.name,p.category,...p.actions.map(a=>a.label)].join(" ").toLowerCase().includes(filter.trim().toLowerCase())).map((pack) => (
                     <div
                       key={pack.id}
                       className="rounded-2xl border border-white/10 bg-[#121722] p-3.5 space-y-2.5"
@@ -299,7 +303,7 @@ export function AppPacksDrawer({
                             </p>
                           )}
                         </div>
-                        {pack.category === "Custom" && (
+                        {!hosted && pack.category === "Custom" && (
                           <button
                             type="button"
                             onClick={() =>
@@ -325,7 +329,7 @@ export function AppPacksDrawer({
                             className="btn-press inline-flex items-center gap-1 rounded-full border border-white/12 bg-white/[0.04] hover:border-emerald-500/50 hover:text-emerald-300 disabled:opacity-45 px-2.5 py-1 text-[11px] text-slate-200 transition-colors"
                           >
                             <Play className="h-2.5 w-2.5 fill-current text-emerald-400" />
-                            <span>{act.label}</span>
+                            <span>{act.label}{web && webAction(act.goal).desktop ? " · PC" : ""}</span>
                           </button>
                         ))}
                       </div>

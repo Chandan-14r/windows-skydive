@@ -172,15 +172,15 @@ class OpenSkyLocalCommandRouter:
     def __init__(self, scroll_ttl_sec: float = 15.0) -> None:
         self.scroll_ttl_sec = scroll_ttl_sec
         self._last_scroll_at: float = 0.0
-        self._last_scroll_dir: int = 0
+        self._last_scroll_dir = ""
 
     def reset(self) -> None:
         self._last_scroll_at = 0.0
-        self._last_scroll_dir = 0
+        self._last_scroll_dir = ""
 
     def record_scroll(self, direction: str) -> None:
         self._last_scroll_at = time.monotonic()
-        self._last_scroll_dir = -1 if direction == "up" else 1
+        self._last_scroll_dir = direction
 
     def match(self, raw_input: str) -> dict[str, Any] | None:
         """Return a deterministic OpenSky action descriptor, or None when VLM planning is needed."""
@@ -194,8 +194,8 @@ class OpenSkyLocalCommandRouter:
 
         # Stateful "a little more" / "a bit more" scroll continuation (15s window)
         if self._last_scroll_dir and (time.monotonic() - self._last_scroll_at) < self.scroll_ttl_sec:
-            if text in ("a little more", "a bit more", "scroll a little more", "more", "again"):
-                direction = "up" if self._last_scroll_dir < 0 else "down"
+            if text in ("a little more", "a bit more", "scroll a little more", "scroll more", "more", "again"):
+                direction = self._last_scroll_dir
                 self._last_scroll_at = time.monotonic()
                 return {
                     "action": "scroll",

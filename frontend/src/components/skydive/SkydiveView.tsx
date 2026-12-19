@@ -1,24 +1,45 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
+  Activity,
+  ArrowRight,
+  Box,
+  Calculator,
+  ChevronDown,
+  CircleHelp,
+  FolderOpen,
+  Github,
+  House,
+  Info,
+  Keyboard,
+  Mail,
+  MapPin,
+  Maximize,
+  Maximize2,
+  MessageCircle,
+  NotebookPen,
+  Rocket,
+  SendHorizontal,
+  Settings,
+  Star,
+  X,
+  Youtube,
+  Zap,
   AlertTriangle,
   Camera,
   Check,
   ChevronRight,
   Copy,
-  Crosshair,
   Eye,
   EyeOff,
   FileCheck2,
   Fingerprint,
   History,
   KeyRound,
-  Layers,
   Loader2,
   Mic,
   MicOff,
   Monitor,
-  MousePointerClick,
   Play,
   Radio,
   ShieldAlert,
@@ -26,11 +47,18 @@ import {
   Sparkles,
   Square,
   Volume2,
+  VolumeX,
   XCircle,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { type LiveVoicePreset, useSkydiveLiveVoice } from "../../hooks/useSkydiveLiveVoice";
+import { type LiveVoicePreset, useCommandDictation, useSkydiveLiveVoice } from "../../hooks/useSkydiveLiveVoice";
 import { api } from "../../lib/api";
+import { connected, hosted, sessionEvents } from "../../hosting";
+import { Connection } from "./Connection";
+import { useScreenShare } from "../../hooks/useScreenShare";
+import { builtins } from "../../lib/packs";
+import { webAction } from "../../lib/webCommands";
+import { lazy, Suspense } from "react";
 import type {
   SkydiveReceiptVerification,
   SkydiveSessionItem,
@@ -62,11 +90,36 @@ const PHASE_BADGE: Record<string, string> = {
   complete: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
 };
 
+const WebGame = lazy(() => import("./WebGame").then(m => ({default:m.WebGame})));
+const repo = "https://github.com/Chandan-14r/windows-skydive";
+function Wave({ reverse = false }: { reverse?: boolean }) {
+  const bars = [
+    4, 8, 11, 7, 14, 20, 12, 24, 38, 54, 29, 17, 10, 20, 15, 29, 44, 60, 40, 24, 16, 32, 58, 76, 52, 33, 20,
+    12, 25, 38, 28, 13, 9, 5,
+  ];
+  return (
+    <span aria-hidden="true" className={reverse ? "sd-wave reverse" : "sd-wave"}>
+      {bars.map((height, i) => (
+        <i key={i} style={{ height, animationDelay: i * -0.17 + "s" }} />
+      ))}
+    </span>
+  );
+}
+
 export function SkydiveView(_props: SkydiveViewProps) {
   const prefersReducedMotion = useReducedMotion();
   const queryClient = useQueryClient();
+  const webMode = hosted && !connected();
+  const screen = useScreenShare();
+  const [webHistory, setWebHistory] = useState<{text:string; reply:string}[]>(() => {
+    if (!webMode) return [];
+    try { return JSON.parse(sessionStorage.getItem("webCommands") || "[]"); } catch { return []; }
+  });
+  useEffect(() => {
+    if (webMode) try { sessionStorage.setItem("webCommands",JSON.stringify(webHistory)); } catch { /* tab only */ }
+  }, [webHistory,webMode]);
 
-  const [goal, setGoal] = useState("Open Windows Calculator and compute 256 * 16 cleanly, then stop.");
+  const [goal, setGoal] = useState("");
   const [mode, setMode] = useState<"act" | "guide">("act");
   const [speedTier, setSpeedTier] = useState<"fast" | "precision" | "frontier">("fast");
   const [voicePreset, setVoicePreset] = useState<LiveVoicePreset>("Puck");
@@ -75,7 +128,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
   const [strictSafety, setStrictSafety] = useState(true);
   const [showOverlay, setShowOverlay] = useState(true);
   const [autoMinimizeBrowser, setAutoMinimizeBrowser] = useState(false);
-  const [liveFeedOn, setLiveFeedOn] = useState(true);
+  const [liveFeedOn, setLiveFeedOn] = useState(false);
   const [snapshotNonce, setSnapshotNonce] = useState(() => Date.now());
 
   const [railTab, setRailTab] = useState<"steps" | "receipt" | "settings">("steps");
@@ -97,18 +150,24 @@ export function SkydiveView(_props: SkydiveViewProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [cameraRpsOpen, setCameraRpsOpen] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
-  const setupPromptedRef = useRef(false);
-  const eventSourceRef = useRef<EventSource | null>(null);
+
+  const eventSourceRef = useRef<ReturnType<typeof sessionEvents> | null>(null);
 
   const statusQuery = useQuery({
     queryKey: ["skydive-status"],
     queryFn: api.getSkydiveStatus,
     refetchInterval: 2500,
   });
+  const pendingActionQuery = useQuery({
+    queryKey: ["skydive-pending-action"],
+    queryFn: api.getPendingAction,
+    refetchInterval: 700,
+  });
 
   const setupQuery = useQuery({
     queryKey: ["skydive-setup"],
     queryFn: api.getSkydiveSetup,
+    enabled: !hosted,
     staleTime: 20_000,
   });
 
@@ -129,24 +188,12 @@ export function SkydiveView(_props: SkydiveViewProps) {
     queryFn: () => api.listSkydiveSessions(15),
   });
 
-  // Immediately inform new users on first launch which API keys unlock Voice/Vision (unless configured)
-  useEffect(() => {
-    if (setupPromptedRef.current || !setupQuery.data) return;
-    setupPromptedRef.current = true;
-    const d = setupQuery.data;
-    if (!d.gemini_configured && !d.groq_or_openai_configured && !d.ollama?.available) {
-      setSetupOpen(true);
-    }
-  }, [setupQuery.data]);
-
   const attachEventStream = (sessionId: string) => {
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
       eventSourceRef.current = null;
     }
-    const es = new EventSource(`/api/skydive/sessions/${sessionId}/events`, {
-      withCredentials: true,
-    });
+    const es = sessionEvents(sessionId);
     eventSourceRef.current = es;
 
     es.addEventListener("session_started", (e) => {
@@ -217,7 +264,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
           if (d.session.steps) setLiveSteps(d.session.steps);
         } else {
           setActiveSession((prev) =>
-            prev ? { ...prev, status: evtName === "error" ? "error" : "aborted" } : prev
+            prev ? { ...prev, status: evtName === "error" ? "error" : "aborted" } : prev,
           );
         }
         if (evtName === "error" && d.error) setActionError(d.error);
@@ -227,8 +274,8 @@ export function SkydiveView(_props: SkydiveViewProps) {
             (evtName === "completed"
               ? "Completed & sealed with SHA-256 Merkle Receipt."
               : evtName === "aborted"
-              ? "Session safely aborted."
-              : d.error || "Session ended.")
+                ? "Session safely aborted."
+                : d.error || "Session ended."),
         );
         void queryClient.invalidateQueries({ queryKey: ["skydive-sessions"] });
         void queryClient.invalidateQueries({ queryKey: ["skydive-status"] });
@@ -300,6 +347,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
       setActionError(null);
       setReceiptVerification(null);
       setPendingConfirm(null);
+      setPhaseBanner("");
       setLiveSteps([]);
       setFocusedStep(null);
       setRailTab("steps");
@@ -315,16 +363,15 @@ export function SkydiveView(_props: SkydiveViewProps) {
   });
 
   const confirmDraftMutation = useMutation({
-    mutationFn: (approve: boolean) => api.confirmWhatsAppDraft(approve),
+    mutationFn: (approve: boolean) => api.confirmWhatsAppDraft(approve, activeWhatsAppDraft!.id),
     onSuccess: (res, approve) => {
       setActiveSession(res.session);
       if (res.session.steps) {
         setLiveSteps(res.session.steps);
         setFocusedStep(res.session.steps[res.session.steps.length - 1] ?? null);
       }
-      setPhaseBanner(
-        res.session.final_summary || (approve ? "WhatsApp draft sent." : "WhatsApp draft cleared.")
-      );
+      setPhaseBanner(res.session.final_summary || (approve ? "Checking the pending action…" : "Cancelling…"));
+      if (res.session.status === "running") attachEventStream(res.session.id);
       void queryClient.invalidateQueries({ queryKey: ["skydive-status"] });
       void queryClient.invalidateQueries({ queryKey: ["skydive-sessions"] });
     },
@@ -350,7 +397,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
       setActiveSession((prev) =>
         prev && (prev.status === "running" || prev.status === "awaiting_confirmation")
           ? { ...prev, status: "aborted" }
-          : prev
+          : prev,
       );
       setPhaseBanner("Hardware Emergency Stop activated.");
       void queryClient.invalidateQueries({ queryKey: ["skydive-status"] });
@@ -366,9 +413,14 @@ export function SkydiveView(_props: SkydiveViewProps) {
   const statusData = statusQuery.data;
   const setupData = setupQuery.data;
   const indexedAppsCount = statusData?.indexed_apps_count ?? catalogQuery.data?.count ?? 0;
-  const packs = packsQuery.data?.packs ?? [];
+  const packs = webMode ? builtins : packsQuery.data?.packs ?? [];
   const sessions = sessionsQuery.data?.sessions ?? [];
-  const activeWhatsAppDraft = liveVoice.pendingDraft ?? statusData?.pending_whatsapp_draft ?? null;
+  const activeWhatsAppDraft = pendingActionQuery.data
+    ? pendingActionQuery.data.draft
+    : statusData?.pending_whatsapp_draft ?? null;
+  const pendingLabel = activeWhatsAppDraft?.action === "comment" ? "Public YouTube comment" :
+    activeWhatsAppDraft?.action === "voice" ? "WhatsApp voice call" :
+    activeWhatsAppDraft?.action === "video" ? "WhatsApp video call" : "WhatsApp message";
 
   const isRunning =
     activeSession?.status === "running" ||
@@ -384,670 +436,707 @@ export function SkydiveView(_props: SkydiveViewProps) {
     setReceiptVerification(null);
     const res = await api.getSkydiveSession(sid);
     setActiveSession(res.session);
+    setPhaseBanner(res.session.final_summary || "");
     const steps = res.session.steps ?? [];
     setLiveSteps(steps);
     setFocusedStep(steps[steps.length - 1] ?? null);
     setRailTab("steps");
   };
-
+  const [tab, setTab] = useState<"Voice Assistant" | "Type Command" | "Quick Actions">("Voice Assistant");
+  const [panel, setPanel] = useState("");
+  const [snapshot, setSnapshot] = useState(false);
+  const [previewError, setPreviewError] = useState(false);
+  const shell = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (shell.current) shell.current.inert = !!(pendingConfirm || setupOpen || drawerOpen);
+  }, [pendingConfirm, setupOpen, drawerOpen]);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const voiceOn = liveVoice.connected || liveVoice.connecting;
+  const { dictating, notice, toggleDictation } = useCommandDictation(
+    (hosted || tab === "Type Command") && !voiceOn && !panel && !setupOpen && !drawerOpen && !pendingConfirm,
+    activeSession?.goal === goal ? "" : goal, setGoal,
+  );
+  const thread = useRef<HTMLDivElement>(null);
+  const followThread = useRef(true);
+  const recordCommand = liveVoice.recordCommand;
+  useEffect(() => {
+    if (activeSession?.final_summary) {
+      recordCommand(activeSession.id, activeSession.goal, activeSession.final_summary);
+    }
+  }, [activeSession, recordCommand]);
+  const busy = isRunning || Boolean(statusData?.act_running);
+  const online = !statusQuery.isError && Boolean(statusData || setupData);
+  const canRun = (online || webMode) && !busy && !dictating;
+  const error =
+    actionError || screen.problem || liveVoice.error || confirmMutation.error?.message || abortMutation.error?.message;
+  const panelName = pendingConfirm ? "" : cameraRpsOpen ? "Camera RPS" : panel;
+  useEffect(() => {
+    if (panelName) dialog.current?.showModal();
+    else dialog.current?.close();
+  }, [panelName]);
+  const closePanel = () => {
+    setCameraRpsOpen(false);
+    setPanel("");
+  };
+  const openPanel = (name: string) => {
+    setPanel(name === "Home" ? "" : name);
+    if (name === "History" && !webMode) void sessionsQuery.refetch();
+    if (name === "Settings") setRailTab("settings");
+  };
+  useEffect(() => {
+    const dismiss = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSetupOpen(false);
+        setDrawerOpen(false);
+      }
+    };
+    window.addEventListener("keydown", dismiss);
+    return () => window.removeEventListener("keydown", dismiss);
+  }, []);
+  const showDesktopInfo = () => setPanel(connected() ? "Connected PC" : hosted ? "Connect PC" : "Web link");
+  const run = (command: string, taskMode: "act" | "guide" = "act") => {
+    if (!canRun || !command.trim()) return;
+    if (webMode) {
+      const action = webAction(command);
+      let reply = action.reply;
+      if (taskMode === "guide") reply = "Guide · " + reply;
+      else if (action.url) {
+        const next = window.open("about:blank","_blank");
+        if (next) {
+          next.opener = null;
+          next.location.replace(action.url);
+          reply = "New tab · " + new URL(action.url).hostname;
+        } else reply = "Your browser blocked the new tab. Allow pop-ups for Skydive and try again.";
+      } else if (action.packs) setDrawerOpen(true);
+      else if (action.desktop) showDesktopInfo();
+      setWebHistory(prev=>[{text:command, reply},...prev].slice(0,30));
+      liveVoice.speakShortConfirmation(reply);
+      setGoal("");
+      return;
+    }
+    setGoal(command);
+    setMode(taskMode);
+    setPhaseBanner("");
+    startMutation.mutate({ goal: command, mode: taskMode });
+  };
+  const toggleVoice = () => (voiceOn ? liveVoice.disconnect() : void liveVoice.connect());
+  const togglePreview = () => {
+    if (hosted) return void screen.toggle();
+    setPreviewError(false);
+    setSnapshotNonce(Date.now());
+    setSnapshot(false);
+    setLiveFeedOn(!liveFeedOn);
+  };
+  const viewRun = () => {
+    if (webMode) return openPanel("History");
+    setRailTab("steps");
+    setPanel("Command details");
+  };
+  const quickActions = [
+    { label: "Screenshot", icon: Camera, color: "purple", command: "Take screenshot" },
+    { label: "Calculator", icon: Calculator, color: "blue", command: "Open Calculator" },
+    { label: "WhatsApp", icon: MessageCircle, color: "green", command: "Open WhatsApp Beta" },
+    { label: "Fullscreen", icon: Maximize, color: "orange", command: "Maximize the YouTube video" },
+    { label: "File Manager", icon: FolderOpen, color: "pink", command: "Open File Explorer" },
+    { label: "YouTube", icon: Youtube, color: "red", command: "Open YouTube" },
+    { label: "GitHub", icon: Github, color: "blue", command: "Open my GitHub repositories" },
+    { label: "Notepad", icon: NotebookPen, color: "green", command: "Open Notepad" },
+    { label: "Gmail", icon: Mail, color: "orange", command: "Open Gmail" },
+    { label: "Google Maps", icon: MapPin, color: "purple", command: "Open Google Maps" },
+  ];
+  const shortcuts = webMode ? [
+    quickActions[5], quickActions[6], quickActions[2], quickActions[8], quickActions[9],
+    {label:"Spotify",icon:Volume2,color:"green",command:"Open Spotify"},
+    {label:"Reddit",icon:MessageCircle,color:"orange",command:"Open Reddit"},
+    {label:"Discord",icon:MessageCircle,color:"purple",command:"Open Discord"},
+    {label:"Google",icon:Zap,color:"blue",command:"Open Google"},
+    {label:"App Packs",icon:Box,color:"pink",command:"App Packs"},
+  ] : quickActions;
+  const actions = (all = false) => (
+    <div className="sd-actions">
+      {shortcuts.slice(0, all ? undefined : 5).map(({ label, icon: Icon, color, command }) => (
+        <button
+          key={label}
+          disabled={!canRun}
+          data-color={color}
+          title={command}
+          onClick={() => run(command)}
+        >
+          <span>
+            <Icon aria-hidden="true" />
+          </span>
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+  const speed = (
+    <label className="sd-speed">
+      <Zap size={18} fill="currentColor" />
+      <select
+        aria-label="Execution speed"
+        value={speedTier}
+        onChange={(e) => setSpeedTier(e.target.value as typeof speedTier)}
+      >
+        <option value="fast">Fast &amp; Smart</option>
+        <option value="precision">Precision</option>
+        <option value="frontier">Frontier</option>
+      </select>
+      <ChevronDown size={14} />
+    </label>
+  );
+  const preview = (
+    <div className="sd-screen">
+      {hosted && screen.stream ?
+        <video ref={v=>{if(v && v.srcObject!==screen.stream) v.srcObject=screen.stream!;}} autoPlay muted playsInline className="absolute inset-0 w-full h-full object-contain" />
+      : (liveFeedOn || snapshot) && !previewError ? (
+        <img
+          key={snapshotNonce}
+          src={snapshot ? api.getSkydiveSnapshotUrl(snapshotNonce) : api.getSkydiveDesktopStreamUrl()}
+          onError={() => setPreviewError(true)}
+          alt={snapshot ? "Desktop snapshot" : "Live Windows desktop"}
+        />
+      ) : (
+        <button
+          className="sd-cover"
+          onClick={() => {
+            if (hosted) return void screen.toggle();
+            setPreviewError(false);
+            setSnapshot(false);
+            setLiveFeedOn(true);
+            setSnapshotNonce(Date.now());
+          }}
+        >
+          <span>
+            <Play size={15} fill="currentColor" />
+            {hosted ? screen.pending ? "Choose screen…" : "Share screen" : previewError ? "Retry preview" : "Start preview"}
+          </span>
+        </button>
+      )}
+    </div>
+  );
+  const state = webMode ? (webHistory.length ? "View history" : "Ready for web") : !online
+    ? statusQuery.isError
+      ? "Offline"
+      : "Connecting…"
+    : pendingConfirm
+      ? "Approval needed"
+      : busy
+        ? "Running command"
+        : activeSession?.status === "error"
+          ? "Command failed"
+          : activeSession?.status === "aborted"
+            ? "Stopped"
+            : activeSession?.status === "completed"
+              ? "Completed"
+              : "Ready for commands";
+  const history = webMode ? webHistory.slice().reverse().flatMap(({text,reply},i)=>[
+    {role:"user",id:"web-"+i,text}, {role:"assistant",id:"reply-"+i,text:reply}
+  ]) : liveVoice.conversationHistory;
+  const latest = history[history.length - 1];
+  const message = liveVoice.busyMessage || (busy && phaseBanner) ||
+    (voiceOn && liveVoice.modelTranscript) || phaseBanner || activeSession?.final_summary;
+  const showMessage = message && latest?.text !== message &&
+    (busy || !latest || liveVoice.modelTranscript || liveVoice.busyMessage || !!error);
+  useEffect(() => {
+    if (thread.current && followThread.current) thread.current.scrollTop = thread.current.scrollHeight;
+  }, [message, history]);
   return (
-    <div className="h-full overflow-y-auto px-2.5 sm:px-5 pb-24 pt-2">
-      {/* Main Obsidian Telemetry Cockpit Frame */}
-      <div className="max-w-7xl mx-auto rounded-[28px] border border-white/[0.08] bg-[#07090e] text-slate-100 shadow-[0_28px_80px_rgba(0,0,0,0.6)] overflow-hidden">
-        {/* Compact 52px Single-Row Header */}
-        <header className="px-4 sm:px-5 py-3 border-b border-white/[0.07] bg-[#0a0d14] flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-3">
-            <div className="h-8 w-8 rounded-xl bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center">
-              <Crosshair className="h-4 w-4 text-emerald-400" />
+    <div className="sd">
+      <div ref={shell} className="sd-shell">
+        <aside className="sd-side">
+          <button className="sd-brand" onClick={() => openPanel("Home")}>
+            <span className="sd-windows" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+              <i />
+            </span>
+            <strong>
+              Windows
+              <br />
+              Skydive
+            </strong>
+            <small>Your AI desktop agent</small>
+          </button>
+          <nav aria-label="Main">
+            {(
+              [
+                ["Home", House],
+                ["History", History],
+                ["Settings", Settings],
+                ["About", Info],
+                ["Help", CircleHelp],
+              ] as const
+            ).map(([name, Icon]) => (
+              <button
+                key={name}
+                aria-current={(panel || "Home") === name ? "page" : undefined}
+                onClick={() => openPanel(name)}
+              >
+                <Icon />
+                {name}
+              </button>
+            ))}
+          </nav>
+          <div className="sd-side-bottom">
+            <div className="sd-device">
+              <Monitor size={19} />
+              <div>
+                <b>{webMode ? "Web mode" : "Windows PC"}</b>
+                <small>
+                  <i className={online ? "sd-dot" : "sd-dot muted"} />
+                  {webMode ? "Browser only" : online ? "Connected" : state}
+                </small>
+              </div>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-semibold tracking-tight text-white">WINDOWS SKYDIVE</span>
-              <span className="rounded-full border border-white/10 bg-white/[0.04] px-2 py-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
-                v{statusData?.engine_version ?? "2.6"}
-              </span>
-              <span className="hidden sm:inline-flex items-center gap-1 rounded-full border border-white/8 bg-white/[0.03] px-2 py-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
-                <Monitor className="h-3 w-3 text-emerald-400" />
-                {statusData ? `${statusData.screen_width}×${statusData.screen_height}` : "..."}
-              </span>
-              {statusData?.ollama?.available && (
-                <span className="hidden md:inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
-                  OLLAMA LOCAL
-                </span>
+            <a className="sd-star" href={repo} target="_blank" rel="noopener noreferrer">
+              <Github size={18} /> Star on GitHub <Star size={15} />
+            </a>
+          </div>
+        </aside>
+        <div className="sd-main">
+          <header className="sd-top" data-running={busy || voiceOn}>
+            {webMode ? <span className="sd-speed"><Zap/>Web mode</span> : speed}
+            <div className="sd-tools">
+              <button aria-label="App Packs" onClick={() => setDrawerOpen(true)}>
+                <Box />
+                App Packs <small>{packs.length || "…"}</small>
+              </button>
+              <button title="Play camera rock, paper, scissors" onClick={() => setCameraRpsOpen(true)}>
+                <Camera />
+                Camera RPS
+              </button>
+              <button onClick={showDesktopInfo}>
+                <Monitor /> {connected() ? "Connected PC" : hosted ? "Connect PC" : "Web link"}
+              </button>
+              {!hosted && <button onClick={() => setSetupOpen(true)}>
+                <KeyRound />
+                API Keys
+              </button>}
+              {(busy || voiceOn) && (
+                <button
+                  className="sd-stop"
+                  onClick={() => {
+                    if (voiceOn) liveVoice.disconnect();
+                    abortMutation.mutate();
+                  }}
+                >
+                  <Square fill="currentColor" />
+                  Stop
+                </button>
               )}
             </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setDrawerOpen(true)}
-              className="btn-press inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-white/[0.04] hover:border-emerald-500/45 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors"
-            >
-              <Layers className="h-3.5 w-3.5 text-emerald-400" />
-              <span>App Packs</span>
-              <span className="font-mono text-[10px] text-slate-400 tabular-nums">({indexedAppsCount})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setCameraRpsOpen((v) => !v)}
-              className={`btn-press inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors ${
-                cameraRpsOpen
-                  ? "border-emerald-500 bg-emerald-500 text-black font-semibold"
-                  : "border-white/12 bg-white/[0.04] hover:border-emerald-500/45 text-slate-200"
-              }`}
-            >
-              <Camera className="h-3.5 w-3.5" />
-              <span>Camera RPS</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSetupOpen(true)}
-              className={`btn-press inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors ${
-                keysConfigured
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
-                  : "border-amber-400/50 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
-              }`}
-            >
-              <KeyRound className="h-3.5 w-3.5" />
-              <span>{keysConfigured ? "API Keys" : "Setup Keys"}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => abortMutation.mutate()}
-              disabled={abortMutation.isPending}
-              className="btn-press inline-flex items-center gap-1.5 rounded-full border border-rose-500/45 bg-rose-500/12 hover:bg-rose-500 hover:text-white px-3 py-1.5 text-xs font-semibold text-rose-300 transition-colors"
-            >
-              <Square className="h-3 w-3 fill-current" />
-              <span>Stop</span>
-            </button>
-          </div>
-        </header>
-
-        {/* Subtle First-Run Key Callout when Gemini isn't configured yet */}
-        {setupData && !setupData.gemini_configured && (
-          <div className="px-5 py-2 border-b border-amber-500/20 bg-amber-500/[0.07] flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="text-amber-200/90">
-              Add a free <strong>GEMINI_API_KEY</strong> (or enable local Ollama) to unlock Gemini 4 Live Voice &amp; Computer Use.
-            </span>
-            <button
-              type="button"
-              onClick={() => setSetupOpen(true)}
-              className="btn-press rounded-full bg-amber-400 hover:bg-amber-300 text-black font-semibold px-3 py-0.5 text-[11px]"
-            >
-              Configure Keys
-            </button>
-          </div>
-        )}
-
-        {/* Main Workspace Split */}
-        <div className="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          {/* Left 8 Cols: Edge-to-Edge Live Desktop Stage + Raycast Command Dock */}
-          <div className="lg:col-span-8 space-y-3.5">
-            {/* Live Stage Header Bar */}
-            <div className="flex items-center justify-between gap-2 px-1">
-              <div className="flex items-center gap-2 min-w-0">
-                <span
-                  className={`h-2 w-2 rounded-full shrink-0 ${
-                    isRunning
-                      ? "bg-emerald-400"
-                      : liveFeedOn
-                      ? "bg-emerald-500/80"
-                      : "bg-slate-600"
-                  }`}
-                />
-                <span className="text-xs font-medium text-slate-200 truncate">
-                  {phaseBanner || "Live Desktop Telemetry · Press ESC ×2 or flick corner to override"}
-                </span>
+          </header>
+          <section className="sd-hero">
+            <div>
+              <h1>
+                Welcome to <strong>Windows Skydive</strong>
+              </h1>
+              <p>Speak. Command. Get it done.</p>
+            </div>
+          </section>
+          {error && (
+            <div role="alert" className="sd-error">
+              <AlertTriangle size={18} />
+              {error}
+            </div>
+          )}
+          {/* Interactive WhatsApp Draft Confirmation Strip */}
+          {activeWhatsAppDraft && (
+            <div className="rounded-2xl border border-amber-400/45 bg-amber-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="text-xs font-semibold text-amber-300 flex items-center gap-1.5">
+                  <ShieldCheck className="h-4 w-4 shrink-0" />
+                  <span>{pendingLabel} · {activeWhatsAppDraft.recipient}</span>
+                </div>
+                <div className="text-sm text-slate-200 break-words">
+                  {activeWhatsAppDraft.message && <q>{activeWhatsAppDraft.message}</q>} Say “confirm” or use the button.
+                </div>
               </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={confirmDraftMutation.isPending}
+                  onClick={() => confirmDraftMutation.mutate(true)}
+                  className="btn-press rounded-full bg-emerald-500 hover:bg-emerald-400 px-3 py-1.5 text-xs font-semibold text-black inline-flex items-center gap-1"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  {activeWhatsAppDraft.action === "comment" ? "Post comment" : activeWhatsAppDraft.action === "message" ? "Confirm & send" : "Start call"}
+                </button>
+                <button
+                  type="button"
+                  disabled={confirmDraftMutation.isPending}
+                  onClick={() => confirmDraftMutation.mutate(false)}
+                  className="btn-press rounded-full border border-rose-500/45 bg-rose-500/15 hover:bg-rose-500 hover:text-white px-3 py-1.5 text-xs font-medium text-rose-300 inline-flex items-center gap-1"
+                >
+                  <XCircle className="h-3.5 w-3.5" />
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+          <div className="sd-grid">
+            <section className="sd-card sd-command">
+              <div className="sd-tabs" role="group" aria-label="Command input">
+                {(
+                  [
+                    ["Voice Assistant", Mic],
+                    ["Type Command", Keyboard],
+                    ["Quick Actions", Zap],
+                  ] as const
+                ).map(([name, Icon]) => (
+                  <button key={name} aria-pressed={tab === name} onClick={() => {
+                    if (name === "Type Command" && voiceOn) liveVoice.disconnect();
+                    setTab(name);
+                  }}>
+                    <Icon />
+                    {name}
+                  </button>
+                ))}
+              </div>
+              {tab === "Voice Assistant" ? (
+                <>
+                  <div className="sd-voice" data-active={voiceOn}>
+                    <div className="sd-sound">
+                      <Wave />
+                      <button
+                        className="sd-mic"
+                        aria-pressed={voiceOn}
+                        aria-label={voiceOn ? "Disconnect voice" : "Tap to speak"}
+                        onClick={hosted ? () => {setTab("Type Command");toggleDictation();} : toggleVoice}
+                        disabled={!webMode && !online && !voiceOn}
+                      >
+                        {liveVoice.connecting ? (
+                          <Loader2 className="animate-spin" />
+                        ) : voiceOn ? (
+                          <MicOff />
+                        ) : (
+                          <Mic />
+                        )}
+                      </button>
+                      <Wave reverse />
+                    </div>
+                    <h2>
+                      {liveVoice.connecting
+                        ? "Connecting…"
+                        : liveVoice.speaking
+                          ? "Speaking…"
+                          : voiceOn
+                            ? "Listening…"
+                            : "Tap to speak"}
+                    </h2>
+                    <p>
+                      {hosted ? "Speak, review your words, then run the command." : voiceOn
+                        ? liveVoice.userTranscript || "Tap the mic again to disconnect"
+                        : liveVoice.spokenReplies ? "Spoken replies on" : "Commands run as you speak. Replies appear in chat."}
+                    </p>
+                  </div>
+                  <div className="sd-prompts">
+                    {(webMode ? ["Open YouTube","Open GitHub","Open WhatsApp","Open Gmail"] : ["Open YouTube", "Take a screenshot", "Open WhatsApp", "Launch Calculator"]).map(
+                      (prompt, i) => (
+                        <button
+                          key={prompt}
+                          disabled={!canRun}
+                          onClick={() => run(webMode ? shortcuts[i].command : quickActions[[5, 0, 2, 1][i]].command)}
+                        >
+                          <Sparkles />
+                          {prompt}
+                        </button>
+                      ),
+                    )}
+                  </div>
+                </>
+              ) : tab === "Type Command" ? (
+                <form
+                  className="sd-type"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!dictating) run(goal, mode);
+                  }}
+                >
+                  <textarea
+                    autoFocus
+                    maxLength={1500}
+                    aria-label={webMode ? "Web command" : "Desktop command"}
+                    readOnly={dictating}
+                    placeholder="Try “Open my GitHub repositories”"
+                    value={goal}
+                    onChange={(e) => setGoal(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (!dictating && e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        run(goal, mode);
+                      }
+                    }}
+                  />
+                  <div>
+                    <button type="button" aria-pressed={mode === "act"} onClick={() => setMode("act")}>
+                      Act
+                    </button>
+                    <button type="button" aria-pressed={mode === "guide"} onClick={() => setMode("guide")}>
+                      Guide
+                    </button>
+                    <button type="button" className="sd-dictate" aria-pressed={dictating} disabled={voiceOn}
+                      onClick={toggleDictation} title="Dictate editable text without running it">
+                      {dictating ? <Square size={14} /> : <Mic size={15} />}
+                      {dictating ? "Stop" : "Dictate"}
+                    </button>
+                    <button className="sd-primary" disabled={dictating || !canRun || !goal.trim()}>
+                      <Play size={14} />
+                      {mode === "act" ? "Run command" : "Show me"}
+                    </button>
+                  </div>
+                  <p role="status">
+                    {dictating ? "Listening… Your words will stay in the text box." : notice || (mode === "act"
+                      ? "Skydive will perform this command."
+                      : webMode ? "Explain without opening a tab." : "Skydive will point to the target without clicking.")}
+                  </p>
+                </form>
+              ) : (
+                actions(true)
+              )}
+            </section>
+            <div className="sd-right">
+              <section className="sd-card sd-preview">
+                <div className="sd-heading">
+                  <h2>
+                    <i className={(screen.stream || liveFeedOn) && !previewError ? "sd-dot" : "sd-dot muted"} />
+                    {snapshot ? "Snapshot" : "Live Preview"}
+                  </h2>
+                  <button
+                    aria-label={screen.stream || liveFeedOn || snapshot ? "Hide desktop" : "Show desktop"}
+                    title={screen.stream || liveFeedOn || snapshot ? "Hide desktop" : "Show desktop"}
+                    onClick={() => (snapshot ? setSnapshot(false) : togglePreview())}
+                  >
+                    {screen.stream || liveFeedOn || snapshot ? <EyeOff /> : <Eye />}
+                  </button>
+                  <button
+                    aria-label="Expand preview"
+                    title="Expand preview"
+                    onClick={() => setPanel("Desktop preview")}
+                  >
+                    <Maximize2 />
+                  </button>
+                </div>
+                {panelName !== "Desktop preview" && preview}
+              </section>
               <button
-                type="button"
-                onClick={() => {
-                  setSnapshotNonce(Date.now());
-                  setLiveFeedOn((v) => !v);
-                }}
-                className="btn-press shrink-0 rounded-full border border-white/10 bg-white/[0.04] hover:bg-white/[0.09] px-2.5 py-1 text-[10px] font-mono text-slate-300 inline-flex items-center gap-1"
+                className="sd-card sd-status"
+                onClick={viewRun}
+                aria-label={"View command details, " + state}
               >
-                {liveFeedOn ? <Eye className="h-3 w-3 text-emerald-400" /> : <EyeOff className="h-3 w-3" />}
-                <span>{liveFeedOn ? "LIVE MJPEG" : "SNAPSHOT"}</span>
+                <span className={webMode || (online && !busy && activeSession?.status !== "error") ? "ok" : ""}>
+                  {webMode ? <Monitor /> : busy || (!online && !statusQuery.isError) ? (
+                    <Loader2 className="animate-spin" />
+                  ) : online && activeSession?.status !== "error" ? (
+                    <Check />
+                  ) : (
+                    <AlertTriangle />
+                  )}
+                </span>
+                <div>
+                  <small>Execution status</small>
+                  <b role="status">{state}</b>
+                </div>
+                <Activity />
+                <ChevronRight />
               </button>
             </div>
-
-            {/* 16:9 Cinema Desktop Viewport */}
-            <div className="relative w-full aspect-video rounded-2xl overflow-hidden border border-white/[0.09] bg-[#04050a] shadow-inner">
-              <img
-                src={
-                  liveFeedOn
-                    ? api.getSkydiveDesktopStreamUrl()
-                    : focusedStep?.frame_url || api.getSkydiveSnapshotUrl(snapshotNonce)
-                }
-                alt="Live Windows Desktop Viewport"
-                className="w-full h-full object-contain select-none"
-              />
-
-              {/* Precision Coordinate Crosshair */}
-              {typeof crosshairX === "number" && typeof crosshairY === "number" && (
-                <motion.div
-                  initial={
-                    prefersReducedMotion
-                      ? { opacity: 0 }
-                      : { transform: "translate(-50%, -50%) scale(0.92)", opacity: 0 }
-                  }
-                  animate={{ transform: "translate(-50%, -50%) scale(1)", opacity: 1 }}
-                  transition={{ duration: 0.16, ease: [0.23, 1, 0.32, 1] }}
-                  style={{
-                    left: `${Math.max(2, Math.min(98, crosshairX / 10))}%`,
-                    top: `${Math.max(4, Math.min(96, crosshairY / 10))}%`,
+            <section className="sd-card sd-quick">
+              <div className="sd-heading">
+                <h2>
+                  <Rocket />
+                  Quick Actions
+                </h2>
+                <button
+                  onClick={() => {
+                    setTab("Quick Actions");
+                    document.querySelector(".sd-command")?.scrollIntoView({ block: "nearest" });
                   }}
-                  className="pointer-events-none absolute z-20"
                 >
-                  <div className="relative flex items-center justify-center">
-                    <span className="h-7 w-7 rounded-full border-2 border-emerald-400 bg-emerald-400/15 shadow-[0_0_20px_rgba(16,185,129,0.55)]" />
-                    <span className="absolute h-2 w-2 rounded-full bg-white" />
-                  </div>
-                  {focusedStep?.intent && (
-                    <div
-                      className={`mt-2 relative whitespace-nowrap max-w-[230px] truncate rounded-lg border border-emerald-500/45 bg-[#07090e]/92 px-2.5 py-1 text-[10px] font-mono text-white shadow-lg ${
-                        crosshairX >= 620
-                          ? "left-full -translate-x-full"
-                          : crosshairX <= 380
-                          ? "left-0"
-                          : "-translate-x-1/2 left-1/2"
-                      }`}
-                    >
-                      [{focusedStep.action_name}] {focusedStep.intent}
-                    </div>
-                  )}
-                </motion.div>
-              )}
-
-              {/* Safety Confirmation Overlay */}
-              <AnimatePresence>
-                {pendingConfirm && (
-                  <motion.div
-                    initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, transform: "scale(0.96)" }}
-                    animate={{ opacity: 1, transform: "scale(1)" }}
-                    exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, transform: "scale(0.96)" }}
-                    transition={{ duration: 0.18, ease: [0.23, 1, 0.32, 1] }}
-                    className="absolute inset-0 z-30 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
-                  >
-                    <div className="max-w-md w-full rounded-2xl border border-amber-500/50 bg-[#0d1119] p-5 shadow-2xl space-y-3">
-                      <div className="flex items-center gap-2 text-amber-400">
-                        <ShieldAlert className="h-5 w-5 shrink-0" />
-                        <h3 className="text-sm font-semibold">Action Confirmation Required</h3>
-                      </div>
-                      <p className="text-xs text-slate-200 leading-relaxed">{pendingConfirm.explanation}</p>
-                      <div className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 font-mono text-[11px] text-slate-300">
-                        Action: <span className="text-amber-300">{pendingConfirm.step.action_name}</span>{" "}
-                        {pendingConfirm.step.actual_x !== null &&
-                          `@ (${pendingConfirm.step.actual_x}, ${pendingConfirm.step.actual_y})`}
-                      </div>
-                      <div className="flex items-center gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            confirmMutation.mutate({ sessionId: pendingConfirm.sessionId, approve: true })
-                          }
-                          className="btn-press flex-1 rounded-full bg-emerald-500 hover:bg-emerald-400 px-3 py-2 text-xs font-semibold text-black inline-flex items-center justify-center gap-1.5"
-                        >
-                          <Check className="h-3.5 w-3.5" />
-                          Approve
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            confirmMutation.mutate({ sessionId: pendingConfirm.sessionId, approve: false })
-                          }
-                          className="btn-press flex-1 rounded-full border border-rose-500/50 bg-rose-500/15 hover:bg-rose-500 hover:text-white px-3 py-2 text-xs font-semibold text-rose-300 inline-flex items-center justify-center gap-1.5"
-                        >
-                          <XCircle className="h-3.5 w-3.5" />
-                          Reject
-                        </button>
-                      </div>
-                    </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-
-            {/* Interactive WhatsApp Draft Confirmation Strip */}
-            {activeWhatsAppDraft && (
-              <div className="rounded-2xl border border-amber-400/45 bg-amber-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="text-xs font-semibold text-amber-300 flex items-center gap-1.5">
-                    <ShieldCheck className="h-4 w-4 shrink-0" />
-                    <span>WhatsApp Draft for {activeWhatsAppDraft.recipient} (Not Sent Yet)</span>
-                  </div>
-                  <div className="text-xs text-slate-200 truncate">
-                    “{activeWhatsAppDraft.message}” · Say &quot;confirm&quot; or click Confirm
-                  </div>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    disabled={confirmDraftMutation.isPending}
-                    onClick={() => confirmDraftMutation.mutate(true)}
-                    className="btn-press rounded-full bg-emerald-500 hover:bg-emerald-400 px-3 py-1.5 text-xs font-semibold text-black inline-flex items-center gap-1"
-                  >
-                    <Check className="h-3.5 w-3.5" />
-                    Confirm &amp; Send
-                  </button>
-                  <button
-                    type="button"
-                    disabled={confirmDraftMutation.isPending}
-                    onClick={() => confirmDraftMutation.mutate(false)}
-                    className="btn-press rounded-full border border-rose-500/45 bg-rose-500/15 hover:bg-rose-500 hover:text-white px-3 py-1.5 text-xs font-medium text-rose-300 inline-flex items-center gap-1"
-                  >
-                    <XCircle className="h-3.5 w-3.5" />
-                    Cancel
-                  </button>
-                </div>
+                  View all <ArrowRight />
+                </button>
               </div>
-            )}
-
-            {/* Camera RPS Showcase Panel */}
-            <CameraRpsArena open={cameraRpsOpen} onClose={() => setCameraRpsOpen(false)} />
-
-            {/* Raycast-Style Floating Bottom Command & Voice Dock */}
-            <div className="rounded-2xl border border-white/[0.09] bg-[#0d1119] p-3.5 space-y-3 shadow-[0_14px_40px_rgba(0,0,0,0.4)]">
+              {actions()}
+            </section>
+            <section className="sd-card sd-assistant">
+              <div className="sd-heading">
+                <h2>
+                  <Sparkles />
+                  AI Assistant
+                </h2>
+                <button className="sd-replies" onClick={liveVoice.toggleReplies}
+                  aria-label="Spoken replies" aria-pressed={liveVoice.spokenReplies}
+                  title={liveVoice.spokenReplies ? "Mute spoken replies" : "Enable spoken replies"}>
+                  {liveVoice.spokenReplies ? <Volume2 /> : <VolumeX />}
+                  {liveVoice.spokenReplies ? "Voice on" : "Text only"}
+                </button>
+                <button onClick={() => setPanel("Voice conversation")} aria-label="Expand conversation">
+                  <Maximize2 />
+                </button>
+              </div>
+              <div className="sd-chat" role="log" aria-label="Assistant conversation" ref={thread}
+                onScroll={(event) => {
+                  const el = event.currentTarget;
+                  followThread.current = el.scrollHeight - el.clientHeight - el.scrollTop < 24;
+                }}>
+                {!latest && !message && <div className="sd-welcome">
+                  <span className="sd-avatar" /><p>Hi there! 👋 How can I help you today?</p>
+                </div>}
+                {history.map(turn => <p key={turn.id} data-role={turn.role}>
+                  <span className="sr-only">{turn.role === "user" ? "You" : "Skydive"} </span>{turn.text}
+                </p>)}
+                {showMessage && <p>{message}</p>}
+              </div>
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  if (goal.trim() && !startMutation.isPending) {
-                    startMutation.mutate(undefined);
-                  }
+                  if (!voiceQuickPrompt.trim()) return;
+                  if (liveVoice.connected) liveVoice.sendText(voiceQuickPrompt);
+                  else run(voiceQuickPrompt);
+                  setVoiceQuickPrompt("");
                 }}
-                className="flex flex-col sm:flex-row gap-2"
               >
                 <input
-                  type="text"
-                  value={goal}
-                  onChange={(e) => setGoal(e.target.value)}
-                  placeholder="Command Windows apps, click any button, or run an App Pack..."
-                  className="flex-1 rounded-full border border-white/12 bg-[#07090e] px-4 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+                  aria-label="Assistant command"
+                  maxLength={1500}
+                  value={voiceQuickPrompt}
+                  onChange={(e) => setVoiceQuickPrompt(e.target.value)}
+                  placeholder={liveVoice.connected ? "Send to voice assistant…" : "Enter a command…"}
                 />
                 <button
-                  type="submit"
-                  disabled={startMutation.isPending || !goal.trim() || !statusData?.ready}
-                  className="btn-press inline-flex items-center justify-center gap-2 rounded-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 px-5 py-2.5 text-xs font-semibold text-black shadow-[0_8px_24px_rgba(16,185,129,0.28)]"
+                  disabled={!voiceQuickPrompt.trim() || (!liveVoice.connected && !canRun)}
+                  aria-label="Send command"
                 >
-                  {startMutation.isPending ? (
-                    <Loader2 className={`h-4 w-4 ${prefersReducedMotion ? "" : "animate-spin"}`} />
-                  ) : (
-                    <Play className="h-3.5 w-3.5 fill-current" />
-                  )}
-                  <span>{isRunning ? "Switch Task" : mode === "guide" ? "Spotlight" : "Execute"}</span>
+                  <SendHorizontal />
                 </button>
               </form>
-
-              {/* Compact Unified Controls Row */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <div className="inline-flex rounded-full border border-white/10 bg-[#07090e] p-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setMode("act")}
-                      className={`btn-press rounded-full px-2.5 py-1 text-[11px] font-medium inline-flex items-center gap-1 ${
-                        mode === "act" ? "bg-emerald-500 text-black font-semibold" : "text-slate-400 hover:text-white"
-                      }`}
-                    >
-                      <MousePointerClick className="h-3 w-3" />
-                      Act
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setMode("guide")}
-                      className={`btn-press rounded-full px-2.5 py-1 text-[11px] font-medium inline-flex items-center gap-1 ${
-                        mode === "guide" ? "bg-sky-400 text-black font-semibold" : "text-slate-400 hover:text-white"
-                      }`}
-                    >
-                      <Eye className="h-3 w-3" />
-                      Guide
-                    </button>
-                  </div>
-
-                  <select
-                    value={speedTier}
-                    onChange={(e) => setSpeedTier(e.target.value as "fast" | "precision" | "frontier")}
-                    aria-label="Model Speed Tier"
-                    style={{ colorScheme: "dark" }}
-                    className="rounded-full border border-white/10 bg-[#07090e] px-3 py-1 text-[11px] text-slate-300 focus:outline-none focus:border-emerald-500"
-                  >
-                    <option value="fast">Fast (Flash-Lite)</option>
-                    <option value="precision">Precision (2.5 Flash)</option>
-                    <option value="frontier">Frontier (Hydrogen)</option>
-                  </select>
-
-                  <button
-                    type="button"
-                    onClick={() => (liveVoice.connected ? liveVoice.disconnect() : void liveVoice.connect())}
-                    className={`btn-press inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[11px] font-semibold transition-all ${
-                      liveVoice.connected
-                        ? "border-emerald-500/60 bg-emerald-500/18 text-emerald-300"
-                        : "border-emerald-400/65 bg-gradient-to-r from-emerald-500/25 to-sky-500/10 text-white shadow-[0_0_24px_rgba(16,185,129,0.18)] hover:border-emerald-300"
-                    }`}
-                  >
-                    {liveVoice.connecting ? (
-                      <Loader2 className={`h-3 w-3 ${prefersReducedMotion ? "" : "animate-spin"}`} />
-                    ) : liveVoice.connected ? (
-                      <Mic className="h-3 w-3 text-emerald-400" />
-                    ) : (
-                      <MicOff className="h-3 w-3 text-slate-400" />
-                    )}
-                    <span>{liveVoice.connected ? `Voice · ${voicePreset}` : "Voice Pilot"}</span>
-                    {!liveVoice.connected && (
-                      <span className="rounded-full bg-emerald-400 px-1.5 py-0.5 text-[8px] font-black tracking-wide text-black">
-                        MAIN
-                      </span>
-                    )}
-                  </button>
-
-                  {!liveVoice.connected && (
-                    <select
-                      aria-label="Voice Persona"
-                      value={voicePreset}
-                      onChange={(e) => setVoicePreset(e.target.value as LiveVoicePreset)}
-                      style={{ colorScheme: "dark" }}
-                      className="rounded-full border border-white/10 bg-[#07090e] px-2.5 py-1 text-[10px] font-mono text-slate-400 focus:outline-none"
-                    >
-                      <option value="Puck">Puck</option>
-                      <option value="Kore">Kore</option>
-                      <option value="Aoede">Aoede</option>
-                      <option value="Charon">Charon</option>
-                      <option value="Fenrir">Fenrir</option>
-                    </select>
-                  )}
-                </div>
-
-                {/* Minimal 4-item Quick Launch Strip */}
-                <div className="flex flex-wrap items-center gap-1">
-                  {STAGE_SHORTCUTS.map((sc) => (
-                    <button
-                      key={sc.label}
-                      type="button"
-                      onClick={() => setGoal(sc.goal)}
-                      className="btn-press rounded-full border border-white/8 bg-white/[0.03] hover:border-emerald-500/40 px-2.5 py-1 text-[10px] text-slate-400 hover:text-white transition-colors"
-                    >
-                      {sc.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Live Voice Active Conversation / Error Strip */}
-              {(liveVoice.connected || liveVoice.error || liveVoice.busyMessage) && (
-                <div className="rounded-xl border border-white/8 bg-black/40 p-2.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
-                    <span className="flex items-center gap-1.5 text-emerald-300">
-                      <Radio className="h-3 w-3" />
-                      {liveVoice.statusMessage || "Gemini 4 Live Voice Active"}
-                    </span>
-                    {liveVoice.speaking && (
-                      <span className="inline-flex items-center gap-1 text-emerald-300">
-                        <Volume2 className="h-3 w-3" /> SPEAKING
-                      </span>
-                    )}
-                  </div>
-                  {liveVoice.busyMessage && (
-                    <div className="text-[11px] text-amber-300">{liveVoice.busyMessage}</div>
-                  )}
-                  {liveVoice.error && <div className="text-[11px] text-rose-400">{liveVoice.error}</div>}
-                  {(liveVoice.conversationHistory.length > 0 || liveVoice.userTranscript || liveVoice.modelTranscript) && (
-                    <div className="space-y-1 text-xs max-h-28 overflow-y-auto pr-1">
-                      {liveVoice.conversationHistory.slice(-4).map((turn) => (
-                        <div key={turn.id} className={turn.role === "user" ? "text-sky-300" : "text-emerald-300"}>
-                          <span className="font-mono text-[10px] opacity-70 mr-1.5">
-                            {turn.role === "user" ? "YOU:" : "AI:"}
-                          </span>
-                          {turn.text}
-                        </div>
-                      ))}
-                      {liveVoice.userTranscript && (
-                        <div className="text-sky-200">
-                          <span className="font-mono text-[10px] opacity-70 mr-1.5">YOU:</span>
-                          {liveVoice.userTranscript}
-                        </div>
-                      )}
-                      {liveVoice.modelTranscript && liveVoice.speaking && (
-                        <div className="text-emerald-200">
-                          <span className="font-mono text-[10px] opacity-70 mr-1.5">AI:</span>
-                          {liveVoice.modelTranscript}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                  {liveVoice.connected && (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        if (voiceQuickPrompt.trim()) {
-                          liveVoice.sendText(voiceQuickPrompt);
-                          setVoiceQuickPrompt("");
-                        }
-                      }}
-                      className="flex gap-2"
-                    >
-                      <input
-                        type="text"
-                        value={voiceQuickPrompt}
-                        onChange={(e) => setVoiceQuickPrompt(e.target.value)}
-                        placeholder="Whisper text command into live voice session..."
-                        className="flex-1 rounded-full border border-white/10 bg-[#07090e] px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
-                      />
-                      <button
-                        type="submit"
-                        className="btn-press rounded-full bg-white/10 hover:bg-emerald-500 hover:text-black px-3 py-1.5 text-xs font-medium text-white"
-                      >
-                        Steer
-                      </button>
-                    </form>
-                  )}
-                </div>
-              )}
-
-              {actionError && (
-                <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-300 flex items-center gap-2">
-                  <AlertTriangle className="h-4 w-4 shrink-0" />
-                  <span>{actionError}</span>
-                </div>
-              )}
-            </div>
+            </section>
           </div>
+          <footer>
+            <span>Windows Skydive · {webMode ? "Web mode" : connected() ? "Connected mode" : "v1.1.0"}</span>
+            <button onClick={viewRun}>
+              <FileCheck2 />
+              {webMode ? "Web history" : "Steps & receipt"}
+            </button>
+            <span>
+              {webMode ? "History stays in this tab" : <>Press <kbd>Esc</kbd> twice to stop</>}
+            </span>
+          </footer>
+        </div>
+      </div>
 
-          {/* Right 4 Cols: Clean Visual Action Rail & Merkle Flight Recorder */}
-          <div className="lg:col-span-4 rounded-2xl border border-white/[0.08] bg-[#0b0e16] p-4 space-y-3.5">
-            <div className="flex items-center gap-1 rounded-full border border-white/10 bg-[#07090e] p-1">
-              {(
-                [
-                  { id: "steps", label: `Steps (${liveSteps.length})`, icon: Sparkles },
-                  { id: "receipt", label: "Receipt", icon: Fingerprint },
-                  { id: "settings", label: "Controls", icon: History },
-                ] as const
-              ).map((t) => {
-                const Icon = t.icon;
-                const active = railTab === t.id;
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setRailTab(t.id)}
-                    className={`btn-press flex-1 rounded-full px-2.5 py-1.5 text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors ${
-                      active ? "bg-emerald-500 text-black font-semibold" : "text-slate-400 hover:text-white"
-                    }`}
-                  >
-                    <Icon className="h-3 w-3" />
-                    <span>{t.label}</span>
-                  </button>
-                );
-              })}
+      <dialog
+        ref={dialog}
+        className="sd-dialog"
+        aria-labelledby="sd-title"
+        data-wide={panelName === "Desktop preview" || cameraRpsOpen}
+        onCancel={closePanel}
+        onClick={(e) => {
+          if (e.target === dialog.current) closePanel();
+        }}
+      >
+        <div className="sd-body space-y-4">
+          <div className="sd-heading">
+            <h2 id="sd-title">{panelName}</h2>
+            <button aria-label="Close panel" onClick={closePanel}>
+              <X />
+            </button>
+          </div>
+          {hosted ? cameraRpsOpen && <Suspense fallback={<p>Opening game…</p>}><WebGame /></Suspense>
+            : <CameraRpsArena open={cameraRpsOpen} onClose={closePanel} />}
+          {["Connect PC","Connected PC","Web link"].includes(panel) && <Connection />}
+          {panel === "Desktop preview" && (
+            <>
+              {preview}
+              <div className="flex flex-wrap gap-2">
+                <button className="sd-primary" onClick={togglePreview}>
+                  {screen.stream || liveFeedOn ? "Hide desktop" : hosted ? "Share screen" : "Start preview"}
+                </button>
+                {!hosted && <button
+                  className="sd-primary"
+                  onClick={() => {
+                    setLiveFeedOn(false);
+                    setSnapshot(true);
+                    setPreviewError(false);
+                    setSnapshotNonce(Date.now());
+                  }}
+                >
+                  Capture snapshot
+                </button>}
+                {snapshot && <button onClick={() => setSnapshot(false)}>Hide snapshot</button>}
+              </div>
+            </>
+          )}
+          {webMode && panel === "History" && <div className="sd-history">
+            {!webHistory.length ? <p>Run a command to see it here.</p> :
+              <button onClick={()=>setWebHistory([])}>Clear web history</button>}
+            {webHistory.map(({text,reply},i)=><button key={i} onClick={()=>{setGoal(text);setTab("Type Command");closePanel();}}>
+              <span>{text}<small>{reply}</small></span><ChevronRight/></button>)}
+          </div>}
+          {!webMode && panel === "History" && (
+            <div className="sd-history">
+              {sessions.length === 0 && (
+                <p>{sessionsQuery.isLoading ? "Loading history…" : "Your commands will appear here."}</p>
+              )}
+              {sessions.map((s) => (
+                <button
+                  key={s.id}
+                  disabled={busy}
+                  onClick={async () => {
+                    try {
+                      await loadHistoricalSession(s.id);
+                      viewRun();
+                    } catch {
+                      setActionError("Could not load this command.");
+                      closePanel();
+                    }
+                  }}
+                >
+                  <span>
+                    {s.goal}
+                    <small>
+                      {s.created_at && new Date(s.created_at).toLocaleString()} · {s.status} · {s.step_count}{" "}
+                      steps
+                    </small>
+                  </span>
+                  <ChevronRight />
+                </button>
+              ))}
             </div>
-
-            {railTab === "steps" && (
-              <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
-                {activeSession && (
-                  <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3 space-y-1">
-                    <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
-                      <span className="text-slate-400">#{activeSession.id.slice(0, 8)}</span>
-                      <span
-                        className={`rounded-full px-2 py-0.5 uppercase font-semibold ${
-                          activeSession.status === "completed"
-                            ? "bg-emerald-500/15 text-emerald-300"
-                            : activeSession.status === "aborted" || activeSession.status === "error"
-                            ? "bg-rose-500/15 text-rose-300"
-                            : "bg-amber-500/15 text-amber-300"
-                        }`}
-                      >
-                        {activeSession.status}
-                      </span>
-                    </div>
-                    <p className="text-xs font-medium text-white leading-snug">{activeSession.goal}</p>
-                    {activeSession.final_summary && (
-                      <p className="text-[11px] text-slate-300 border-t border-white/8 pt-1.5 mt-1.5 leading-relaxed">
-                        {activeSession.final_summary}
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                {liveSteps.length === 0 ? (
-                  <div className="rounded-2xl border border-dashed border-white/10 p-6 text-center space-y-2">
-                    <Monitor className="h-6 w-6 mx-auto text-emerald-400/70" />
-                    <p className="text-xs font-medium text-slate-200">Telemetry Rail Ready</p>
-                    <p className="text-[11px] text-slate-400 leading-relaxed">
-                      Every desktop action, screen verification check, and SHA-256 Merkle frame streams here in real time.
-                    </p>
-                  </div>
-                ) : (
-                  liveSteps.map((st) => {
-                    const selected = focusedStep?.step_index === st.step_index;
-                    const expanded = expandedStepHash === st.step_index;
-                    return (
-                      <div
-                        key={`${st.session_id}-${st.step_index}`}
-                        className={`rounded-xl border p-3 transition-colors space-y-1.5 ${
-                          selected
-                            ? "border-emerald-500/50 bg-emerald-500/[0.08]"
-                            : "border-white/8 bg-white/[0.02] hover:border-white/20"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setFocusedStep(st)}
-                            className="flex items-center gap-1.5 text-left min-w-0"
-                          >
-                            <span
-                              className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
-                                PHASE_BADGE[st.phase] ?? PHASE_BADGE.act
-                              }`}
-                            >
-                              #{st.step_index} {st.action_name}
-                            </span>
-                            {st.actual_x !== null && st.actual_y !== null && (
-                              <span className="font-mono text-[10px] text-slate-400 tabular-nums">
-                                ({st.actual_x},{st.actual_y})
-                              </span>
-                            )}
-                          </button>
-                          <span className="font-mono text-[10px] text-slate-400 tabular-nums shrink-0">
-                            {st.latency_ms}ms
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-100 leading-snug">{st.intent}</p>
-                        {st.grounding_note && (
-                          <div className="rounded-lg bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-300 flex items-center gap-1">
-                            <ShieldCheck className="h-3 w-3 shrink-0" />
-                            <span className="truncate">{st.grounding_note}</span>
-                          </div>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setExpandedStepHash(expanded ? null : st.step_index)}
-                          className="inline-flex items-center gap-1 text-[10px] font-mono text-slate-500 hover:text-slate-300"
-                        >
-                          <ChevronRight className={`h-2.5 w-2.5 transition-transform ${expanded ? "rotate-90" : ""}`} />
-                          <span>{expanded ? st.frame_sha256 : `Audit · ${st.safety_status}`}</span>
-                        </button>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            )}
-
-            {railTab === "receipt" && (
-              <div className="space-y-3 max-h-[540px] overflow-y-auto pr-1">
-                {activeSession?.receipt ? (
-                  <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/[0.06] p-3.5 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-[11px] font-semibold text-emerald-300">
-                        {activeSession.receipt.algorithm}
-                      </span>
-                      <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-mono text-emerald-300">
-                        {receiptVerification ? (receiptVerification.valid ? "VERIFIED" : "FAILED") : "SEALED"}
-                      </span>
-                    </div>
-                    <div className="font-mono text-[10px] text-slate-400 break-all rounded-lg bg-black/40 border border-white/8 p-2">
-                      {activeSession.merkle_root}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => verifyReceiptMutation.mutate(activeSession.id)}
-                        disabled={verifyReceiptMutation.isPending}
-                        className="btn-press flex-1 rounded-full bg-emerald-500 hover:bg-emerald-400 text-black font-semibold px-3 py-1.5 text-xs inline-flex items-center justify-center gap-1.5"
-                      >
-                        {verifyReceiptMutation.isPending ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <FileCheck2 className="h-3.5 w-3.5" />
-                        )}
-                        Verify Proofs
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(JSON.stringify(activeSession.receipt, null, 2));
-                          setCopiedReceipt(true);
-                          window.setTimeout(() => setCopiedReceipt(false), 1600);
-                        }}
-                        className="btn-press rounded-full border border-white/12 bg-white/5 px-3 py-1.5 text-xs text-slate-200 inline-flex items-center gap-1"
-                      >
-                        {copiedReceipt ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                        JSON
-                      </button>
-                    </div>
-                    {receiptVerification && (
-                      <div className="space-y-1 pt-1 border-t border-white/10">
-                        {receiptVerification.leaf_checks.map((lc) => (
-                          <div
-                            key={lc.index}
-                            className="flex items-center justify-between text-[10px] font-mono text-slate-300"
-                          >
-                            <span className="truncate">#{lc.index} {lc.action_name}</span>
-                            <span className={lc.valid ? "text-emerald-400" : "text-rose-400"}>
-                              {lc.valid ? "OK" : "ERR"}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="rounded-2xl border border-dashed border-white/10 p-6 text-center space-y-2">
-                    <Fingerprint className="h-6 w-6 mx-auto text-emerald-400/70" />
-                    <p className="text-xs font-medium text-slate-200">No Merkle Receipt Yet</p>
-                    <p className="text-[11px] text-slate-400 leading-relaxed">
-                      Every completed mission seals its screenshots and coordinates into an immutable SHA-256 proof.
-                    </p>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {railTab === "settings" && (
+          )}
+          {webMode && panel === "Settings" && <>
+            <button className="sd-line w-full" onClick={liveVoice.toggleReplies}>Spoken replies · {liveVoice.spokenReplies ? "On" : "Off"}</button>
+            <button className="sd-line w-full" onClick={showDesktopInfo}>Connect PC <ChevronRight/></button>
+            <p>Web history stays in this tab. Voice input uses your browser’s speech service. Sharing a screen only displays it here.</p>
+          </>}
+          {!webMode && panel === "Settings" && (
+            <>
+              <div className="sd-line">Execution speed {speed}</div>
+              <label className="sd-line">
+                {hosted ? "Voice preset (desktop only)" : "Assistant voice"}{" "}
+                <select
+                  value={voicePreset}
+                  disabled={hosted || voiceOn}
+                  onChange={(e) => setVoicePreset(e.target.value as LiveVoicePreset)}
+                >
+                  {["Puck", "Kore", "Aoede", "Charon", "Fenrir"].map((name) => (
+                    <option key={name}>{name}</option>
+                  ))}
+                </select>
+              </label>
+              <button
+                className="sd-line w-full"
+                onClick={() => {
+                  if (hosted) return showDesktopInfo();
+                  closePanel();
+                  setSetupOpen(true);
+                }}
+              >
+                {hosted ? "Manage connection" : "API keys"} {keysConfigured ? "· Gemini configured" : ""}
+                <ChevronRight />
+              </button>
               <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1 text-xs">
                 {[
                   {
@@ -1057,7 +1146,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
                     set: setStrictSafety,
                   },
                   {
-                    title: "Desktop Target Reticle HUD",
+                    title: "Highlight desktop targets",
                     desc: "Draw click-through targeting brackets across live Windows apps.",
                     val: showOverlay,
                     set: setShowOverlay,
@@ -1085,7 +1174,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
                     </div>
                     <input
                       type="checkbox"
-                      checked={opt.val}
+                      disabled={hosted && opt.title==="Strict Safety Gate"} checked={opt.val}
                       onChange={(e) => opt.set(e.target.checked)}
                       className="accent-emerald-500 h-4 w-4 shrink-0"
                     />
@@ -1093,7 +1182,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
                 ))}
 
                 <div className="rounded-xl border border-white/8 bg-white/[0.025] p-3 flex items-center justify-between">
-                  <span className="font-medium text-slate-100">Max VLM Turns</span>
+                  <span className="font-medium text-slate-100">Maximum steps</span>
                   <input
                     type="number"
                     min={1}
@@ -1103,32 +1192,384 @@ export function SkydiveView(_props: SkydiveViewProps) {
                     className="w-16 rounded-lg border border-white/12 bg-[#07090e] px-2 py-1 text-xs font-mono text-white text-center tabular-nums"
                   />
                 </div>
-
-                {sessions.length > 0 && (
-                  <div className="pt-2 border-t border-white/8 space-y-1.5">
-                    <div className="text-[10px] font-mono uppercase text-slate-400">Recent Flights</div>
-                    {sessions.slice(0, 6).map((s) => (
-                      <button
-                        key={s.id}
-                        type="button"
-                        onClick={() => void loadHistoricalSession(s.id)}
-                        className="w-full text-left rounded-xl border border-white/8 bg-white/[0.02] hover:border-emerald-500/40 px-3 py-2 space-y-0.5"
-                      >
-                        <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
-                          <span>{s.mode.toUpperCase()} · {s.step_count} steps</span>
-                          <span>{s.status}</span>
-                        </div>
-                        <div className="text-xs text-slate-200 truncate">{s.goal}</div>
-                      </button>
-                    ))}
-                  </div>
-                )}
               </div>
-            )}
-          </div>
-        </div>
-      </div>
+            </>
+          )}
+          {panel === "About" && (
+            <>
+              <p>
+                Windows Skydive is an open-source desktop assistant. Use voice or text to open apps, browse
+                the web, and automate tasks on your PC.
+              </p>
+              <p>
+                {!webMode && <>Engine {statusData?.engine_version} · {indexedAppsCount} indexed apps · </>}{packs.length} app
+                packs
+              </p>
+              <a className="sd-primary" href={repo} target="_blank" rel="noopener noreferrer">
+                <Github size={17} />
+                View on GitHub
+              </a>
+            </>
+          )}
+          {webMode && panel === "Help" && <>
+            <p>Try “Open YouTube”, “Search Google for museums”, “Open Gmail” or “Calculate 32 × 16”. Searches open in a new tab.</p>
+            <p>Use the microphone to dictate, review and run. Your browser may use an online speech service. Screen sharing stays in the dashboard.</p>
+            <p>For installed apps and desktop commands, pair this browser with Skydive on the same PC.</p>
+            <button className="sd-primary" onClick={showDesktopInfo}>Connect PC</button>
+          </>}
+          {!webMode && panel === "Help" && (
+            <>
+              <h3>Run your first command</h3>
+              <p>
+                Choose Type Command and enter “Open YouTube”. Use Act to run it or Guide to point to a visible
+                item. Select a sample to edit it first.
+              </p>
+              <div className="sd-history">
+                {STAGE_SHORTCUTS.map((sc) => (
+                  <button
+                    key={sc.label}
+                    onClick={() => {
+                      setGoal(sc.goal);
+                      if (voiceOn) liveVoice.disconnect();
+                      setTab("Type Command");
+                      closePanel();
+                    }}
+                  >
+                    {sc.goal}
+                    <ChevronRight />
+                  </button>
+                ))}
+              </div>
+              <h3>Voice and privacy</h3>
+              <p>
+                Voice Assistant runs spoken commands. Replies appear in chat. Select Text only to turn
+                on spoken replies, or select Voice on to mute them. For editable text, choose Type Command
+                and Dictate. Review the transcript before selecting Run command.
+              </p>
+              <p>
+                Dictation uses your browser’s speech service. Live voice can send audio and desktop images
+                to Gemini. Hiding the preview only hides the dashboard image. Tap the microphone again to
+                disconnect.
+              </p>
+              <h3>Stop a command</h3>
+              <p>
+                Use Stop or press Escape twice. Keep safety confirmations enabled in Settings to review
+                sensitive actions.
+              </p>
+            </>
+          )}
+          {panel === "Voice conversation" && (
+            <>
+              <div className="sd-line">
+                <button onClick={liveVoice.toggleReplies} aria-pressed={liveVoice.spokenReplies}>
+                  {liveVoice.spokenReplies ? <Volume2 size={16} /> : <VolumeX size={16} />}
+                  {liveVoice.spokenReplies ? "Spoken replies on" : "Text only"}
+                </button>
+                {voiceOn && <button onClick={liveVoice.disconnect}>Disconnect voice</button>}
+              </div>
+              <div className="sd-chat sd-expanded" role="log" aria-label="Conversation history">
+                {history.map(turn => (
+                  <p key={turn.id} data-role={turn.role}>
+                    <strong>{turn.role === "user" ? "You" : "Skydive"}</strong>{turn.text}
+                  </p>
+                ))}
+                {voiceOn && liveVoice.userTranscript && !history.slice(-2).some(t => t.text === liveVoice.userTranscript) &&
+                  <p data-role="user">{liveVoice.userTranscript}</p>}
+                {showMessage && <p>{message}</p>}
+                {!latest && !message && !liveVoice.userTranscript && <p>Your commands and replies will appear here.</p>}
+              </div>
+              {voiceOn && <p><Radio size={14} /> {liveVoice.statusMessage}</p>}
+              {liveVoice.error && <p role="alert">{liveVoice.error}</p>}
+            </>
+          )}
+          {panel === "Command details" && (
+            <>
+              <div className="sd-line">
+                <button aria-pressed={railTab === "steps"} onClick={() => setRailTab("steps")}>
+                  Steps ({liveSteps.length})
+                </button>
+                <button aria-pressed={railTab === "receipt"} onClick={() => setRailTab("receipt")}>
+                  Receipt
+                </button>
+                <button onClick={() => openPanel("History")}>History</button>
+              </div>
+              {!hosted && railTab === "steps" && focusedStep?.frame_url && (
+                <div className="relative">
+                  <img src={focusedStep.frame_url} alt="Selected step" className="rounded-xl w-full" />
+                  {/* Precision Coordinate Crosshair */}
+                  {typeof crosshairX === "number" && typeof crosshairY === "number" && (
+                    <motion.div
+                      initial={
+                        prefersReducedMotion
+                          ? { opacity: 0 }
+                          : { transform: "translate(-50%, -50%) scale(0.92)", opacity: 0 }
+                      }
+                      animate={{ transform: "translate(-50%, -50%) scale(1)", opacity: 1 }}
+                      transition={{ duration: 0.16, ease: [0.23, 1, 0.32, 1] }}
+                      style={{
+                        left: `${Math.max(2, Math.min(98, crosshairX / 10))}%`,
+                        top: `${Math.max(4, Math.min(96, crosshairY / 10))}%`,
+                      }}
+                      className="pointer-events-none absolute z-20"
+                    >
+                      <div className="relative flex items-center justify-center">
+                        <span className="h-7 w-7 rounded-full border-2 border-emerald-400 bg-emerald-400/15 shadow-[0_0_20px_rgba(16,185,129,0.55)]" />
+                        <span className="absolute h-2 w-2 rounded-full bg-white" />
+                      </div>
+                      {focusedStep?.intent && (
+                        <div
+                          className={`mt-2 relative whitespace-nowrap max-w-[230px] truncate rounded-lg border border-emerald-500/45 bg-[#07090e]/92 px-2.5 py-1 text-[10px] font-mono text-white shadow-lg ${
+                            crosshairX >= 620
+                              ? "left-full -translate-x-full"
+                              : crosshairX <= 380
+                                ? "left-0"
+                                : "-translate-x-1/2 left-1/2"
+                          }`}
+                        >
+                          [{focusedStep.action_name}] {focusedStep.intent}
+                        </div>
+                      )}
+                    </motion.div>
+                  )}
+                </div>
+              )}
+              {railTab === "steps" && (
+                <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
+                  {activeSession && (
+                    <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3 space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
+                        <span className="text-slate-400">#{activeSession.id.slice(0, 8)}</span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 uppercase font-semibold ${
+                            activeSession.status === "completed"
+                              ? "bg-emerald-500/15 text-emerald-300"
+                              : activeSession.status === "aborted" || activeSession.status === "error"
+                                ? "bg-rose-500/15 text-rose-300"
+                                : "bg-amber-500/15 text-amber-300"
+                          }`}
+                        >
+                          {activeSession.status}
+                        </span>
+                      </div>
+                      <p className="text-xs font-medium text-white leading-snug">{activeSession.goal}</p>
+                      {activeSession.final_summary && (
+                        <p className="text-[11px] text-slate-300 border-t border-white/8 pt-1.5 mt-1.5 leading-relaxed">
+                          {activeSession.final_summary}
+                        </p>
+                      )}
+                    </div>
+                  )}
 
+                  {liveSteps.length === 0 ? (
+                    <div className="rounded-2xl border border-dashed border-white/10 p-6 text-center space-y-2">
+                      <Monitor className="h-6 w-6 mx-auto text-emerald-400/70" />
+                      <p className="text-xs font-medium text-slate-200">No steps yet</p>
+                      <p className="text-[11px] text-slate-400 leading-relaxed">
+                        Run a command to see the actions Skydive takes.
+                      </p>
+                    </div>
+                  ) : (
+                    liveSteps.map((st) => {
+                      const selected = focusedStep?.step_index === st.step_index;
+                      const expanded = expandedStepHash === st.step_index;
+                      return (
+                        <div
+                          key={`${st.session_id}-${st.step_index}`}
+                          className={`rounded-xl border p-3 transition-colors space-y-1.5 ${
+                            selected
+                              ? "border-emerald-500/50 bg-emerald-500/[0.08]"
+                              : "border-white/8 bg-white/[0.02] hover:border-white/20"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setFocusedStep(st)}
+                              className="flex items-center gap-1.5 text-left min-w-0"
+                            >
+                              <span
+                                className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                                  PHASE_BADGE[st.phase] ?? PHASE_BADGE.act
+                                }`}
+                              >
+                                #{st.step_index} {st.action_name}
+                              </span>
+                              {st.actual_x !== null && st.actual_y !== null && (
+                                <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                                  ({st.actual_x},{st.actual_y})
+                                </span>
+                              )}
+                            </button>
+                            <span className="font-mono text-[10px] text-slate-400 tabular-nums shrink-0">
+                              {st.latency_ms}ms
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-100 leading-snug">{st.intent}</p>
+                          {st.grounding_note && (
+                            <div className="rounded-lg bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-300 flex items-center gap-1">
+                              <ShieldCheck className="h-3 w-3 shrink-0" />
+                              <span className="truncate">{st.grounding_note}</span>
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setExpandedStepHash(expanded ? null : st.step_index)}
+                            className="inline-flex items-center gap-1 text-[10px] font-mono text-slate-500 hover:text-slate-300"
+                          >
+                            <ChevronRight
+                              className={`h-2.5 w-2.5 transition-transform ${expanded ? "rotate-90" : ""}`}
+                            />
+                            <span>{expanded ? st.frame_sha256 : `Audit · ${st.safety_status}`}</span>
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+
+              {railTab === "receipt" && (
+                <div className="space-y-3 max-h-[540px] overflow-y-auto pr-1">
+                  {activeSession?.receipt ? (
+                    <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/[0.06] p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] font-semibold text-emerald-300">
+                          {activeSession.receipt.algorithm}
+                        </span>
+                        <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-mono text-emerald-300">
+                          {receiptVerification
+                            ? receiptVerification.valid
+                              ? "VERIFIED"
+                              : "FAILED"
+                            : "SEALED"}
+                        </span>
+                      </div>
+                      <div className="font-mono text-[10px] text-slate-400 break-all rounded-lg bg-black/40 border border-white/8 p-2">
+                        {activeSession.merkle_root}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => verifyReceiptMutation.mutate(activeSession.id)}
+                          disabled={verifyReceiptMutation.isPending}
+                          className="btn-press flex-1 rounded-full bg-emerald-500 hover:bg-emerald-400 text-black font-semibold px-3 py-1.5 text-xs inline-flex items-center justify-center gap-1.5"
+                        >
+                          {verifyReceiptMutation.isPending ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <FileCheck2 className="h-3.5 w-3.5" />
+                          )}
+                          Verify Proofs
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(
+                              JSON.stringify(activeSession.receipt, null, 2),
+                            );
+                            setCopiedReceipt(true);
+                            window.setTimeout(() => setCopiedReceipt(false), 1600);
+                          }}
+                          className="btn-press rounded-full border border-white/12 bg-white/5 px-3 py-1.5 text-xs text-slate-200 inline-flex items-center gap-1"
+                        >
+                          {copiedReceipt ? (
+                            <Check className="h-3 w-3 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          JSON
+                        </button>
+                      </div>
+                      {receiptVerification && (
+                        <div className="space-y-1 pt-1 border-t border-white/10">
+                          {receiptVerification.leaf_checks.map((lc) => (
+                            <div
+                              key={lc.index}
+                              className="flex items-center justify-between text-[10px] font-mono text-slate-300"
+                            >
+                              <span className="truncate">
+                                #{lc.index} {lc.action_name}
+                              </span>
+                              <span className={lc.valid ? "text-emerald-400" : "text-rose-400"}>
+                                {lc.valid ? "OK" : "ERR"}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="rounded-2xl border border-dashed border-white/10 p-6 text-center space-y-2">
+                      <Fingerprint className="h-6 w-6 mx-auto text-emerald-400/70" />
+                      <p className="text-xs font-medium text-slate-200">No Merkle Receipt Yet</p>
+                      <p className="text-[11px] text-slate-400 leading-relaxed">
+                        Every completed mission seals its screenshots and coordinates into an immutable
+                        SHA-256 proof.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </dialog>
+      {/* Safety Confirmation Overlay */}
+      <AnimatePresence>
+        {pendingConfirm && (
+          <motion.div
+            initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, transform: "scale(0.96)" }}
+            animate={{ opacity: 1, transform: "scale(1)" }}
+            exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, transform: "scale(0.96)" }}
+            transition={{ duration: 0.18, ease: [0.23, 1, 0.32, 1] }}
+            className="fixed inset-0 z-[200] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          >
+            <div
+              role="alertdialog"
+              aria-label="Action confirmation required"
+              className="max-w-md w-full rounded-2xl border border-amber-500/50 bg-[#0d1119] p-5 shadow-2xl space-y-3"
+            >
+              <div className="flex items-center gap-2 text-amber-400">
+                <ShieldAlert className="h-5 w-5 shrink-0" />
+                <h3 className="text-sm font-semibold">Action Confirmation Required</h3>
+              </div>
+              <p className="text-xs text-slate-200 leading-relaxed">{pendingConfirm.explanation}</p>
+              <div className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 font-mono text-[11px] text-slate-300">
+                Action: <span className="text-amber-300">{pendingConfirm.step.action_name}</span>{" "}
+                {pendingConfirm.step.actual_x !== null &&
+                  `@ (${pendingConfirm.step.actual_x}, ${pendingConfirm.step.actual_y})`}
+              </div>
+              {confirmMutation.error && (
+                <p role="alert" className="text-rose-300">
+                  {confirmMutation.error.message}
+                </p>
+              )}
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    confirmMutation.mutate({ sessionId: pendingConfirm.sessionId, approve: true })
+                  }
+                  className="btn-press flex-1 rounded-full bg-emerald-500 hover:bg-emerald-400 px-3 py-2 text-xs font-semibold text-black inline-flex items-center justify-center gap-1.5"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  Approve
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    confirmMutation.mutate({ sessionId: pendingConfirm.sessionId, approve: false })
+                  }
+                  className="btn-press flex-1 rounded-full border border-rose-500/50 bg-rose-500/15 hover:bg-rose-500 hover:text-white px-3 py-2 text-xs font-semibold text-rose-300 inline-flex items-center justify-center gap-1.5"
+                >
+                  <XCircle className="h-3.5 w-3.5" />
+                  Reject
+                </button>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
       {/* App Packs & 400+ Apps Slide-Over Drawer */}
       <AppPacksDrawer
         open={drawerOpen}
@@ -1136,16 +1577,13 @@ export function SkydiveView(_props: SkydiveViewProps) {
         packs={packs}
         catalog={catalogQuery.data}
         catalogLoading={catalogQuery.isFetching}
-        ready={Boolean(statusData?.ready)}
-        busy={startMutation.isPending}
+        ready={online || webMode}
+        busy={busy}
         onRefreshCatalog={() => void catalogQuery.refetch()}
         onRefreshPacks={() => void queryClient.invalidateQueries({ queryKey: ["skydive-app-packs"] })}
-        onRunGoal={(g) => {
-          setGoal(g);
-          setMode("act");
-          startMutation.mutate({ goal: g, mode: "act" });
-        }}
+        onRunGoal={(g) => run(g)}
         onFillGoal={(g) => {
+          setTab("Type Command");
           setGoal(g);
           setMode("act");
         }}

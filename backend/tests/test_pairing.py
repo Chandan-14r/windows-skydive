@@ -1,0 +1,58 @@
+from unittest.mock import patch
+import pytest
+from fastapi.testclient import TestClient
+from fastapi import HTTPException
+
+from app.main import app
+from app.pairing import BASE, SITE, Pairing
+
+WEB = {"Origin": SITE}
+LOCAL = {"Origin": "http://127.0.0.1:8000", "X-Skydive-Local": "1"}
+
+
+def test_code_expires_and_limits_guesses():
+    pairing = Pairing()
+    code = pairing.generate()
+    for _ in range(5):
+        with pytest.raises(HTTPException):
+            pairing.redeem("wrong")
+    with pytest.raises(HTTPException):
+        pairing.redeem(code)
+    code = pairing.generate()
+    pairing.until = -1
+    with pytest.raises(HTTPException):
+        pairing.redeem(code)
+    token = pairing.redeem(pairing.generate())
+    assert pairing.valid("Bearer " + token)
+    pairing.expires = -1
+    assert not pairing.valid("Bearer " + token)
+
+
+def test_web_pairing():
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        assert client.post(BASE+"/pair-code", headers=WEB).status_code == 403
+        assert client.get(BASE+"/catalog", headers=WEB).status_code == 401
+        assert client.get(BASE+"/status", headers={"Origin":"https://fake.example"}).status_code == 403
+        assert client.get(BASE+"/status", headers={"Host":"evil.test"}).status_code == 403
+        assert client.post(BASE+"/pair-code", headers={"Origin":LOCAL["Origin"]}).status_code == 403
+        res = client.options(BASE+"/pair", headers={**WEB, "Access-Control-Request-Method":"POST"})
+        assert res.status_code == 204
+        assert res.headers["access-control-allow-origin"] == SITE
+        code = client.post(BASE+"/pair-code", headers=LOCAL).json()["code"]
+        assert code.startswith("8000-")
+        payload = {"code":code.split("-")[1]}
+        token = client.post(BASE+"/pair", headers=WEB, json=payload).json()["token"]
+        assert client.post(BASE+"/pair", headers=WEB, json=payload).status_code == 403
+        headers = {**WEB, "Authorization": "Bearer "+token}
+        assert client.get(BASE+"/app-packs", headers=headers).json()["count"] >= 7
+        for path in ("/setup", "/snapshot", "/stream-desktop", "/rps/cam-stream", "/confirm-token/123"):
+            assert client.get(BASE+path, headers=headers).status_code == 403
+        for path in ("/setup/keys","/app-packs","/pair-code"):
+            assert client.post(BASE+path, headers=headers).status_code == 403
+        with patch("app.api.skydive.launch_skydive_session") as launch, \
+                patch("app.api.skydive.serialize_skydive_session", return_value={"status":"running"}):
+            assert client.post(BASE+"/sessions", headers=headers, json={
+                "goal":"simulated", "require_safety_confirmations":False}).status_code == 200
+            assert launch.call_args.kwargs["require_safety_confirmations"] is True
+        assert client.post(BASE+"/disconnect",headers=headers).status_code == 200
+        assert client.get(BASE+"/app-packs",headers=headers).status_code == 401

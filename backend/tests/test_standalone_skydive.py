@@ -15,6 +15,15 @@ from app.services import camera_rps, skydive_app_packs, skydive_engine, skydive_
 
 def test_standalone_endpoints_zero_auth_setup_app_packs_and_rps():
     with TestClient(app) as client:
+        import asyncio
+        # Session launch schedules an asyncio task and must run on the ASGI event loop.
+        with patch("app.api.skydive.launch_skydive_session", side_effect=lambda *a, **kw: asyncio.get_running_loop()), \
+                patch("app.api.skydive.serialize_skydive_session", return_value={"status": "running"}):
+            assert client.post("/api/skydive/sessions", json={"goal": "X"}).status_code == 200
+        for text in ("Hey Skydive, visit Canva", "the second one", "open my Git Hub repos"):
+            response = client.post("/api/skydive/voice/intent", json={"transcript": text})
+            assert response.json()["intent"]["kind"] == "browser"
+        assert client.post("/api/skydive/voice/intent", json={"transcript": "what do you see?"}).json()["intent"] is None
         h = client.get("/api/health")
         assert h.status_code == 200
         assert h.json()["status"] == "healthy"
@@ -58,3 +67,16 @@ def test_standalone_popup_cancel_whatsapp_draft_and_app_pack_routing():
     assert wa is not None and wa["kind"] == "whatsapp_type_active" and wa["message"] == "hi"
     sp = skydive_engine._parse_fast_path_intent("Next song on Spotify")
     assert sp is not None and sp["kind"] == "app_pack" and sp["pack"]["id"] == "spotify-media"
+
+
+def test_local_windows_actions_ready_without_provider_keys():
+    from app.config import settings
+    with patch.object(settings, "gemini_api_key", ""), patch.object(settings, "openai_api_key", ""), \
+            patch("app.api.skydive.probe_local_ollama", return_value={"available": False, "models": [],
+                                                                  "vision_models": [], "chat_models": []}):
+        with TestClient(app) as client:
+            status = client.get("/api/skydive/status").json()
+    assert status["win32_sendinput"] is True
+    assert status["ready"] is True
+    assert status["gemini_configured"] is False
+    assert status["groq_configured"] is False

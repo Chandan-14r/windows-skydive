@@ -11,11 +11,12 @@ import type {
   WhatsAppDraftItem,
 } from "./types";
 
+import { desktopFetch } from "../hosting";
 const API_BASE = "/api";
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const isFormData = init?.body instanceof FormData;
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await desktopFetch(`${API_BASE}${path}`, {
     credentials: "include",
     headers: {
       ...(isFormData ? {} : { "Content-Type": "application/json" }),
@@ -32,6 +33,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getSkydiveStatus: () => requestJson<SkydiveStatusResponse>("/skydive/status"),
+  getPendingAction: () => requestJson<{ draft: WhatsAppDraftItem | null }>("/skydive/whatsapp-draft"),
   getSkydiveCatalog: () => requestJson<SkydiveCatalogResponse>("/skydive/catalog"),
   startSkydiveSession: (payload: {
     goal: string;
@@ -60,12 +62,12 @@ export const api = {
         body: JSON.stringify({ approve }),
       }
     ),
-  confirmWhatsAppDraft: (approve: boolean) =>
+  confirmWhatsAppDraft: (approve: boolean, action_id: string) =>
     requestJson<{ session: SkydiveSessionItem; pending_whatsapp_draft: WhatsAppDraftItem | null }>(
       "/skydive/whatsapp-draft/confirm",
       {
         method: "POST",
-        body: JSON.stringify({ approve }),
+        body: JSON.stringify({ approve, action_id }),
       }
     ),
   abortSkydive: () =>

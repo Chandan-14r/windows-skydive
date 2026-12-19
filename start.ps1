@@ -12,6 +12,9 @@ if (-not (Test-Path (Join-Path $Root ".env"))) {
 }
 
 $VenvPy = Join-Path $BackendDir ".venv\Scripts\python.exe"
+if (Test-Path (Join-Path $BackendDir ".venv312\Scripts\python.exe")) {
+    $VenvPy = Join-Path $BackendDir ".venv312\Scripts\python.exe"
+}
 if (-not (Test-Path $VenvPy)) {
     Write-Host "[Backend] Creating Python .venv and installing dependencies..." -ForegroundColor Cyan
     Push-Location $BackendDir
@@ -27,18 +30,35 @@ if (-not (Test-Path (Join-Path $FrontendDir "node_modules"))) {
     Pop-Location
 }
 
-$BackendJob = Start-Process -FilePath $VenvPy `
-    -ArgumentList "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000" `
+function Get-SkydiveFreePort([int]$PreferredPort) {
+    foreach ($port in @($PreferredPort, 0)) {
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $port)
+        try {
+            $listener.Start()
+            return $listener.LocalEndpoint.Port
+        } catch [System.Net.Sockets.SocketException] {
+            if ($port -eq 0) { throw }
+        } finally { $listener.Stop() }
+    }
+}
+$ApiPort = Get-SkydiveFreePort 8000
+$UiPort = Get-SkydiveFreePort 5173
+$PreviousPort = $env:SKYDIVE_API_PORT
+$env:SKYDIVE_API_PORT = "$ApiPort"
+$BackendJob = Start-Process -WindowStyle Hidden -FilePath $VenvPy `
+    -ArgumentList "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$ApiPort" `
     -WorkingDirectory $BackendDir `
     -PassThru
 
-Write-Host "[Started] FastAPI Backend (PID $($BackendJob.Id)) -> http://127.0.0.1:8000" -ForegroundColor Cyan
+Write-Host "[Started] FastAPI Backend (PID $($BackendJob.Id)) -> http://127.0.0.1:$ApiPort" -ForegroundColor Cyan
 
 try {
-    Set-Location $FrontendDir
-    Write-Host "[Started] Frontend Cockpit -> http://127.0.0.1:5173 (Ctrl+C to stop)" -ForegroundColor Green
-    npm run dev -- --host 127.0.0.1 --port 5173
+    Push-Location $FrontendDir
+    Write-Host "[Started] Frontend Cockpit -> http://127.0.0.1:$UiPort (Ctrl+C to stop)" -ForegroundColor Green
+    npm run dev -- --host 127.0.0.1 --port $UiPort --strictPort
 } finally {
+    Pop-Location
+    $env:SKYDIVE_API_PORT = $PreviousPort
     if ($BackendJob -and -not $BackendJob.HasExited) {
         Stop-Process -Id $BackendJob.Id -Force -ErrorAction SilentlyContinue
     }

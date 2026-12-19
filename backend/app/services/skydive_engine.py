@@ -8,7 +8,6 @@ import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import ctypes
-from difflib import SequenceMatcher
 import hashlib
 import io
 import json
@@ -40,10 +39,12 @@ from sqlalchemy.orm import Session
 from app.config import BACKEND_DIR, settings
 from app.db.database import SessionLocal
 from app.db.models import SkydiveSession, SkydiveStep
-from app.services import skydive_app_packs, skydive_grounding, skydive_opensky, skydive_os_skills, skydive_win32
+from app.services import skydive_actions as actions
+from app.services import skydive_app_packs, skydive_browser, skydive_grounding, skydive_opensky, skydive_os_skills, skydive_win32
 from app.services.skydive_perception import (
     build_desktop_context_prompt,
     capture_uia_controls_sync,
+    capture_whatsapp_controls_fast_sync,
     list_open_windows_sync,
     resolve_app_or_folder_target,
 )
@@ -399,7 +400,8 @@ class OverlayController:
         try:
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             self._proc = subprocess.Popen(
-                [sys.executable, "-m", "app.services.skydive_overlay", "--parent-pid", str(os.getpid())],
+                [sys.executable, *(["--overlay"] if getattr(sys, "frozen", False)
+                                   else ["-m", "app.services.skydive_overlay"]), "--parent-pid", str(os.getpid())],
                 cwd=str(BACKEND_DIR),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
@@ -561,11 +563,21 @@ def _is_veritas_browser_window(title: str, proc_name: str) -> bool:
     if proc_name in _EXCLUDED_PROC_NAMES:
         return False
     upper = clean.upper()
+    if re.match(r"WINDOWS SKYDIVE [\u2014-] OPEN-SOURCE WINDOWS DESKTOP AUTOPILOT", upper):
+        return True
     if "VERITAS —" in clean or "VERITAS -" in clean or "TRUTH COMMAND CENTER" in upper:
         return True
     if any(tok in upper for tok in ("127.0.0.1:5173", "LOCALHOST:5173", "127.0.0.1:5300", "LOCALHOST:5300")):
         return True
-    if proc_name in _BROWSER_PROC_NAMES and ("VERITAS" in upper or "127.0.0.1" in upper or "LOCALHOST" in upper):
+    if proc_name in _BROWSER_PROC_NAMES and (
+        "VERITAS" in upper
+        or "WINDOWS SKYDIVE" in upper
+        or any(host in upper for host in (
+            "127.0.0.1:8173", "LOCALHOST:8173",
+            "127.0.0.1:5173", "LOCALHOST:5173",
+            "127.0.0.1:5300", "LOCALHOST:5300",
+        ))
+    ):
         return True
     return False
 
@@ -631,10 +643,11 @@ def probe_local_ollama() -> dict[str, Any]:
     if "127.0.0.1" not in base:
         candidates.append("http://127.0.0.1:11434")
 
-    for url_base in candidates:
+    for url_base in dict.fromkeys(candidates):
         try:
             req = urllib.request.Request(f"{url_base}/api/tags", method="GET")
-            with urllib.request.urlopen(req, timeout=0.9) as resp:
+            local_host = (urllib.parse.urlsplit(url_base).hostname or "") in ("localhost", "127.0.0.1", "::1")
+            with urllib.request.urlopen(req, timeout=0.35 if local_host else 0.9) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             raw_models = data.get("models") or []
             names: list[str] = []
@@ -700,6 +713,7 @@ class ActiveSessionRuntime:
         self.confirm_event = asyncio.Event()
         self.confirm_decision: bool | None = None
         self.confirm_token: str = ""
+        self.pending_action_id: str | None = None
         self.last_agent_cursor: tuple[int, int] | None = None
         self.done = False
         self.done_event = asyncio.Event()
@@ -825,13 +839,16 @@ def _build_skydive_system_instruction(mode: Literal["act", "guide"]) -> str:
         "2. NEVER click inside the VERITAS web page itself — NEVER click its DEMOS quick-fill pills, live preview card, or red STOP/ABORT button unless the user explicitly asks to interact with VERITAS.\n"
         "3. USE [WINDOWS OS KNOWLEDGE], UIA COORDINATES & WINDOWS SHORTCUTS:\n"
         "   - Prefer exact UIA control coordinates (`@(norm_x,norm_y)`) and `[focused]`/`[editable]` hints when clicking inputs or taskbar buttons instead of guessing.\n"
+        "   - For each new browser search or URL, start a fresh tab with Ctrl+T. Never reuse the active page. "
+        "Use the official URL for named sites, github.com/repos for my repositories. Wait for results before selecting "
+        "a matching hyperlink, not the query box or a tab title. Open links with Ctrl+Shift+click.\n"
         "   - Use native hotkeys cleanly when appropriate: close tab `['ctrl', 'w']`, new tab `['ctrl', 't']`, zoom in `['ctrl', 'add']`, zoom out `['ctrl', 'subtract']`, reset zoom `['ctrl', '0']`, fullscreen `f11`, minimize all `['win', 'd']`, snap left/right `['win', 'left']`/`['win', 'right']`.\n"
         "   - To open any visible folder, file, or desktop icon in File Explorer or on the Desktop, ALWAYS use `double_click` at its center (a single `click` only selects it without opening!).\n"
         "   - Alternatively, inside File Explorer call `hotkey` `['ctrl', 'l']` and `type` the folder path with `press_enter=true`.\n"
         "   - To open an app or folder when none is visible yet, prefer `hotkey` `['win', 'r']` + `type` executable (`'calc'`, `'notepad'`, `'explorer'`, `'ms-settings:display'`, `'shell:Downloads'`) with `press_enter=true`, OR `hotkey` `['win']` + `type` app name with `press_enter=true`.\n"
         "   - Use exact lowercase key names (`'win'`, `'ctrl'`, `'alt'`, `'shift'`, `'enter'`, `'esc'`, `'tab'`).\n"
         "4. MULTI-ACTION MACRO STEPS (ACT MODE):\n"
-        "   - When multiple deterministic actions are already visible on the current screen (e.g. `click` an input box then `type` with `press_enter=true`, or `hotkey` `['ctrl', 'l']` then `type` URL with `press_enter=true`, or `click` a field then `drag_and_drop`), emit 2-3 sequential `function_call`s in a single turn so execution finishes fast without waiting for extra round-trips.\n"
+        "   - When multiple deterministic actions are already visible on the current screen (e.g. `click` an input box then `type` with `press_enter=true`, or `hotkey` `['ctrl', 't']` then `type` URL with `press_enter=true`, or `click` a field then `drag_and_drop`), emit 2-3 sequential `function_call`s in a single turn so execution finishes fast without waiting for extra round-trips.\n"
         "   - Stop the macro sequence whenever you need to observe a newly opened window or dialog render before clicking inside it.\n"
         "5. Seek user confirmation (safety_decision=require_confirmation or ask explicitly) ONLY before sending external emails/messages/DMs, financial payments/transfers, deleting files, entering passwords/credentials, or accepting legal agreements.\n"
         "6. Never try to solve CAPTCHAs or bypass authentication gates.\n"
@@ -921,12 +938,45 @@ def _requires_strict_policy_confirmation(
     return False, ""
 
 
+def _is_whatsapp(info):
+    proc = str(info.get("process_name") or info.get("process") or "").lower()
+    return proc.startswith("whatsapp") or (proc == "applicationframehost.exe"
+                                          and str(info.get("title", "")).lower().startswith("whatsapp"))
+
+
+def _verify_planner_action(fname, args, goal, observed_window):
+    """Check every provider's proposal again immediately before input."""
+    if fname in ("wait", "take_screenshot", "key_up", "mouse_up"):
+        return ""
+    fg = skydive_win32.get_foreground_window_info()
+    if not fg.get("hwnd") or fg != observed_window:
+        return "The active window changed during planning."
+    proc = str(fg.get("process_name", "")).lower()
+    if _is_whatsapp(fg) or (proc in _BROWSER_PROC_NAMES and re.search(r"\bWhatsApp\b", fg.get("title", ""), re.I)):
+        return "Use a WhatsApp command with the exact contact and message or call type."
+    if _is_veritas_browser_window(fg.get("title", ""), proc):
+        return "Focus the intended app or page first."
+    typing = fname == "type"
+    if typing and (not args.get("text") or str(args["text"]) not in goal):
+        return "Specify the exact text to type."
+    if typing or fname in ("click", "double_click", "triple_click", "right_click", "middle_click", "mouse_down"):
+        controls = capture_uia_controls_sync(max_items=160, timeout_sec=1.1)
+        hit = skydive_grounding.verified_model_target(controls, args.get("x"), args.get("y"), typing=typing)
+        if not hit or skydive_win32.get_foreground_window_info() != fg:
+            return "Could not verify one visible control for this action."
+        if re.fullmatch(r"Send(?: message)?|(?:Voice|Audio|Video) call|Post|Comment", hit["name"], re.I):
+            return "Specify the exact message or call and confirm separately."
+    return ""
+
+
 def _execute_windows_action_sync(
     fname: str,
     args: dict[str, Any],
     screen_w: int,
     screen_h: int,
     runtime: ActiveSessionRuntime,
+    goal: str,
+    observed_window: dict,
 ) -> tuple[dict[str, Any], int | None, int | None]:
     """Execute one ComputerUse action cleanly via native Win32 SendInput with physical failsafe guards."""
     _ensure_dpi_awareness()
@@ -949,6 +999,10 @@ def _execute_windows_action_sync(
         args = {**args, "seconds": 5}
     else:
         fname = alias_map.get(fname, fname)
+
+    reason = _verify_planner_action(fname, args, goal, observed_window)
+    if reason or runtime.abort_flag.is_set():
+        return {"blocked": True, "reason": reason or runtime.abort_reason}, None, None
 
     # Physical corner failsafe & human mouse override detection
     if fname not in ("wait", "take_screenshot", "press_key", "hotkey", "key_down", "key_up", "scroll"):
@@ -979,15 +1033,29 @@ def _execute_windows_action_sync(
         if fname == "move":
             skydive_win32.move_mouse_smooth(actual_x, actual_y, duration=0.0, steps=1, abort_flag=runtime.abort_flag)
             settle_delay = 0.04
-        elif fname == "click":
-            skydive_win32.click_mouse(actual_x, actual_y, button="left", clicks=1, duration=0.0)
-            settle_delay = 0.09
-        elif fname == "double_click":
-            skydive_win32.click_mouse(actual_x, actual_y, button="left", clicks=2, duration=0.0)
-            settle_delay = 0.16
-        elif fname == "triple_click":
-            skydive_win32.click_mouse(actual_x, actual_y, button="left", clicks=3, duration=0.0)
-            settle_delay = 0.14
+        elif fname in ("click", "double_click", "triple_click"):
+            fg = skydive_win32.get_foreground_window_info()
+            proc = str(fg.get("process_name", "")).lower()
+            if proc in _BROWSER_PROC_NAMES:
+                links = capture_uia_controls_sync(max_items=168, timeout_sec=1.1, browser_links=True)
+                if runtime.abort_flag.is_set() or skydive_win32.get_foreground_window_info() != fg:
+                    return {"error": "Browser focus changed"}, None, None
+                for item in links:
+                    if item.get("control_type") != "hyperlink" or not item.get("norm_bounds"):
+                        continue
+                    left, top, right, bottom = item["norm_bounds"]
+                    if left <= args["x"] <= right and top <= args["y"] <= bottom:
+                        if item.get("href"):
+                            result = _open_browser_tab(proc, item["href"], fg, runtime)
+                            return {"opened": result.get("launched", False)}, actual_x, actual_y
+                        _activate_link(actual_x, actual_y)
+                        runtime.last_agent_cursor = (actual_x, actual_y)
+                        return {"clicked": True}, actual_x, actual_y
+                if _SEARCH_TITLE.search(fg.get("title", "")) and not links:
+                    return {"error": "Cannot confirm browser links"}, None, None
+            clicks = {"click": 1, "double_click": 2, "triple_click": 3}[fname]
+            skydive_win32.click_mouse(actual_x, actual_y, button="left", clicks=clicks, duration=0.0)
+            settle_delay = 0.09 if clicks == 1 else 0.16
         elif fname == "right_click":
             skydive_win32.click_mouse(actual_x, actual_y, button="right", clicks=1, duration=0.0)
             settle_delay = 0.10
@@ -1020,7 +1088,20 @@ def _execute_windows_action_sync(
             skydive_win32.click_mouse(actual_x, actual_y, button="left", clicks=1, duration=0.0)
             runtime.last_agent_cursor = _get_physical_cursor_pos()
             time.sleep(0.05)
-        extra_meta = skydive_win32.send_unicode_text(text, press_enter=press_enter, clear_before=clear_before)
+        fg = skydive_win32.get_foreground_window_info()
+        proc = str(fg.get("process_name", "")).lower()
+        if proc in _BROWSER_PROC_NAMES and press_enter:
+            controls = capture_uia_controls_sync(max_items=16, timeout_sec=0.8)
+            if runtime.abort_flag.is_set() or skydive_win32.get_foreground_window_info() != fg:
+                return {"error": "Browser focus changed"}, None, None
+            if _address_focused(controls) and not re.match(r"^new tab\b", fg.get("title", ""), re.I):
+                dest = skydive_browser.browser_url(text, "search")
+                result = _open_browser_tab(proc, dest, fg, runtime)
+                return {"typed": result.get("launched", False)}, actual_x, actual_y
+            if _is_veritas_browser_window(fg.get("title", ""), proc):
+                return {"error": "Dashboard input protected"}, None, None
+        extra_meta = skydive_win32.send_unicode_text(text, press_enter=press_enter, clear_before=clear_before,
+                                                      abort_flag=runtime.abort_flag)
         settle_delay = 0.22 if press_enter else 0.10
 
     elif fname == "press_key":
@@ -1060,6 +1141,15 @@ def _execute_windows_action_sync(
         if isinstance(raw_keys, str):
             raw_keys = [part.strip() for part in raw_keys.split("+") if part.strip()]
         mapped = [_normalize_win_key(str(k)) for k in (raw_keys or []) if str(k).strip()]
+        if mapped in (["alt", "left"], ["alt", "right"]):
+            fg = skydive_win32.get_foreground_window_info()
+            if str(fg.get("process_name", "")).lower() in _BROWSER_PROC_NAMES:
+                direction = "back" if mapped[1] == "left" else "forward"
+                return _browser_history(direction, fg, screen_w, screen_h, runtime), None, None
+        if mapped in (["ctrl", "l"], ["alt", "d"]):
+            fg = skydive_win32.get_foreground_window_info()
+            if str(fg.get("process_name", "")).lower() in _BROWSER_PROC_NAMES:
+                mapped = ["ctrl", "t"]
         if not mapped:
             return {"error": f"Unsupported hotkey sequence: {raw_keys}"}, actual_x, actual_y
         try:
@@ -1184,6 +1274,7 @@ _ACTIVE_GENERIC_BOX_RE = re.compile(
 _wa_draft_lock = threading.RLock()
 _pending_wa_draft: dict[str, Any] | None = None
 _WA_DRAFT_TTL_SEC = 180.0
+_social_action_lock = asyncio.Lock()
 
 
 def set_pending_whatsapp_draft(draft: dict[str, Any]) -> None:
@@ -1191,6 +1282,7 @@ def set_pending_whatsapp_draft(draft: dict[str, Any]) -> None:
     with _wa_draft_lock:
         _pending_wa_draft = {
             **draft,
+            "id": uuid.uuid4().hex,
             "created_mono": time.monotonic(),
         }
 
@@ -1204,12 +1296,25 @@ def get_pending_whatsapp_draft() -> dict[str, Any] | None:
             _pending_wa_draft = None
             return None
         return {
+            "id": _pending_wa_draft["id"],
+            "action": _pending_wa_draft.get("action", "message"),
+            "video": _pending_wa_draft.get("video", ""),
             "contact": str(_pending_wa_draft.get("contact") or ""),
             "recipient": str(_pending_wa_draft.get("recipient") or ""),
             "message": str(_pending_wa_draft.get("message") or ""),
             "target": dict(_pending_wa_draft.get("target") or {}),
             "hwnd": int(_pending_wa_draft.get("hwnd") or 0),
         }
+
+
+def _claim_pending_action(action_id: str):
+    # Claim once before any await. A duplicate confirmation cannot send twice.
+    with _wa_draft_lock:
+        draft = get_pending_whatsapp_draft()
+        if not draft or draft["id"] != action_id:
+            return None
+        clear_pending_whatsapp_draft()
+        return draft
 
 
 def clear_pending_whatsapp_draft() -> None:
@@ -1219,7 +1324,7 @@ def clear_pending_whatsapp_draft() -> None:
 
 
 _FAST_WA_CONFIRM_RE = re.compile(
-    r"^(?:(?:yes|ok|okay|yeah|yep|sure|alright|please)[\s,]+)?(?:confirm(?:\s+(?:and\s+)?send(?:\s+(?:it|now|the\s+message))?)?|send\s+(?:it|that|this|the\s+draft(?:ed)?\s+message|now|the\s+message)(?:\s+now)?|yes[\s,]+send(?:\s+it)?|go\s+ahead(?:\s+and\s+send(?:\s+it)?)?|approve(?:\s+(?:and\s+)?send)?)(?:\s+(?:in|on)\s+whatsapp(?:\s+beta)?)?[.!?]*$",
+    r"^(?:(?:yes|ok|okay|yeah|yep|sure|alright|please)[\s,]+)?(?:confirm\s+(?:whatsapp send|call|post|now)|confirm(?:\s+(?:and\s+)?send(?:\s+(?:it|now|the\s+message))?)?|send\s+(?:it|that|this|the\s+draft(?:ed)?\s+message|now|the\s+message)(?:\s+now)?|yes[\s,]+send(?:\s+it)?|go\s+ahead(?:\s+and\s+send(?:\s+it)?)?|approve(?:\s+(?:and\s+)?send)?)(?:\s+(?:in|on)\s+whatsapp(?:\s+beta)?)?[.!?]*$",
     re.IGNORECASE,
 )
 _FAST_WA_CANCEL_RE = re.compile(
@@ -1248,23 +1353,6 @@ _WA_NON_WHATSAPP_APP_RE = re.compile(
 
 def _normalize_whatsapp_contact(raw: str) -> str:
     s = _strip_matching_quotes((raw or "").strip()).rstrip(".!?").strip()
-    correction = re.search(
-        r"\b(?:change|replace|correct|fix)\s+(?:the\s+)?(?:contact\s+|name\s+|chat\s+)?(.+?)"
-        r"\s+(?:to|with|as)\s+(?P<final>.+?)$",
-        s,
-        flags=re.IGNORECASE,
-    )
-    if correction:
-        s = correction.group("final").strip()
-    else:
-        instead = re.search(
-            r"\binstead\s+of\s+(.+?)(?:\s*,\s*|\s+use\s+|\s+try\s+)"
-            r"(?:(?:use|try)\s+)?(?P<final>.+?)$",
-            s,
-            flags=re.IGNORECASE,
-        )
-        if instead:
-            s = instead.group("final").strip()
     s = re.sub(r"^(?:the\s+)?(?:chat\s+(?:with|for|of)|contact)\s+", "", s, flags=re.IGNORECASE).strip()
     s = re.sub(r"^(?:to|for)\s+", "", s, flags=re.IGNORECASE).strip()
     s = re.sub(r"\s+(?:in|on)\s+(?:the\s+)?whatsapp(?:\s+beta)?$", "", s, flags=re.IGNORECASE).strip()
@@ -1279,6 +1367,8 @@ def _normalize_whatsapp_contact(raw: str) -> str:
 
 def _normalize_whatsapp_message(raw: str) -> tuple[str, bool]:
     s = (raw or "").strip()
+    if len(s) >= 2 and (s[0], s[-1]) in (('"', '"'), ("'", "'"), ("“", "”")):
+        return s[1:-1], False
     s = re.sub(
         r"(?:,?\s*\band\s+(?:send|submit|press\s+enter)(?:\s+it)?)+$",
         "",
@@ -1296,45 +1386,6 @@ def _normalize_whatsapp_message(raw: str) -> tuple[str, bool]:
     ).strip()
     s = _strip_matching_quotes(s)
     return s, False
-
-
-def _whatsapp_tokens(text: str) -> list[str]:
-    stop = {"the", "chat", "with", "contact", "my", "to", "for", "whatsapp", "beta", "unread", "message", "messages"}
-    return [tok for tok in re.findall(r"[a-z0-9]+", (text or "").lower()) if tok not in stop]
-
-
-def _is_self_contact_query(contact: str) -> bool:
-    low = (contact or "").strip().lower()
-    return low in {"me", "myself", "you", "self"} or "(you)" in low
-
-
-def _whatsapp_name_matches(candidate: str, contact: str, *, allow_self: bool = False) -> bool:
-    cand_raw = (candidate or "").strip()
-    cand_low = cand_raw.lower()
-    if not cand_low:
-        return False
-    if not allow_self and "(you)" in cand_low:
-        return False
-    cand_clean = re.sub(r"^(?:contact\s+info|type\s+a\s+message\s+to)\s+", "", cand_low).strip()
-    cand_clean = re.sub(r"^\d+\s+unread\s+messages?\s+", "", cand_clean).strip()
-    contact_clean = _normalize_whatsapp_contact(contact).lower()
-    if not contact_clean:
-        return False
-    if re.search(rf"(?<![a-z0-9]){re.escape(contact_clean)}(?![a-z0-9])", cand_clean):
-        return True
-    c_tokens = _whatsapp_tokens(contact_clean)
-    if not c_tokens:
-        return False
-    cand_words = set(re.findall(r"[a-z0-9]+", cand_clean))
-    return all(tok in cand_words for tok in c_tokens)
-
-
-def _whatsapp_name_similarity(candidate: str, contact: str) -> float:
-    cand = re.sub(r"[^a-z0-9]+", " ", (candidate or "").lower()).strip()
-    want = re.sub(r"[^a-z0-9]+", " ", _normalize_whatsapp_contact(contact).lower()).strip()
-    if not cand or not want:
-        return 0.0
-    return SequenceMatcher(None, cand, want).ratio()
 
 
 def _has_whatsapp_uia_surface(uia_items: list[dict[str, Any]]) -> bool:
@@ -1366,126 +1417,10 @@ def _find_whatsapp_search_edit(uia_items: list[dict[str, Any]]) -> dict[str, Any
     return None
 
 
-def _find_whatsapp_compose_edit(uia_items: list[dict[str, Any]]) -> dict[str, Any] | None:
-    has_wa = _has_whatsapp_uia_surface(uia_items)
-    for item in uia_items:
-        if item.get("source") == "taskbar" or not item.get("editable"):
-            continue
-        low = str(item.get("name") or "").lower()
-        if low.startswith("type a message"):
-            return item
-        if has_wa and int(item.get("norm_x") or 0) >= 325 and int(item.get("norm_y") or 0) >= 740:
-            return item
-    return None
-
-
-def _whatsapp_active_recipient(uia_items: list[dict[str, Any]]) -> str:
-    for item in uia_items:
-        if item.get("source") == "taskbar":
-            continue
-        name = str(item.get("name") or "").strip()
-        low = name.lower()
-        if low.startswith("contact info "):
-            return name[len("contact info ") :].strip()
-    for item in uia_items:
-        if item.get("source") == "taskbar" or not item.get("editable"):
-            continue
-        name = str(item.get("name") or "").strip()
-        low = name.lower()
-        if low.startswith("type a message to "):
-            return name[len("type a message to ") :].strip()
-    # Header fallback when WhatsApp exposes active contact name in top header region without 'Contact info' prefix
-    skip_hdr = {
-        "search",
-        "voice call",
-        "video call",
-        "close",
-        "minimize",
-        "maximize",
-        "restore",
-        "menu",
-        "whatsapp beta",
-        "whatsapp",
-        "chats",
-        "all",
-        "unread",
-        "favourites",
-    }
-    for item in uia_items:
-        if item.get("source") == "taskbar":
-            continue
-        nx = int(item.get("norm_x") or 0)
-        ny = int(item.get("norm_y") or 0)
-        if not (340 <= nx <= 780 and 38 <= ny <= 145):
-            continue
-        name = str(item.get("name") or "").strip()
-        low = name.lower()
-        if name and len(name) <= 48 and low not in skip_hdr and "search" not in low:
-            return name
-    return ""
-
-
-def _match_whatsapp_uia_row(uia_items: list[dict[str, Any]], contact: str) -> dict[str, Any] | None:
-    allow_self = _is_self_contact_query(contact)
-    has_wa = _has_whatsapp_uia_surface(uia_items)
-    if not has_wa:
-        return None
-    contact_clean = _normalize_whatsapp_contact(contact).lower()
-    noise_names = {"chats", "calls", "status", "settings", "profile", "new chat", "filter", "search", "archived"}
-    best_score = -1
-    best_item: dict[str, Any] | None = None
-    for item in uia_items:
-        if item.get("source") == "taskbar":
-            continue
-        ctype = str(item.get("control_type") or "").lower()
-        if ctype not in ("dataitem", "listitem", "button"):
-            continue
-        nx = int(item.get("norm_x") or 0)
-        ny = int(item.get("norm_y") or 0)
-        if not (15 <= nx <= 350 and 190 <= ny <= 930):
-            continue
-        name = str(item.get("name") or "").strip()
-        low = name.lower()
-        if not low or low in noise_names or low.startswith("contact info "):
-            continue
-        exact_match = _whatsapp_name_matches(name, contact_clean, allow_self=allow_self)
-        similarity = _whatsapp_name_similarity(name, contact_clean)
-        if not exact_match and similarity < 0.88:
-            continue
-        stripped = re.sub(r"^\d+\s+unread\s+messages?\s+", "", low).strip()
-        score = 1
-        if stripped.startswith(contact_clean):
-            score += 4
-        if similarity >= 0.88:
-            score += int(similarity * 2)
-        if ctype == "dataitem":
-            score += 2
-        if score > best_score:
-            best_score = score
-            best_item = item
-    return best_item
-
-
 def _find_whatsapp_mic_button(uia_items: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    mic_btn: dict[str, Any] | None = None
-    send_btn: dict[str, Any] | None = None
-    for item in uia_items:
-        if item.get("source") == "taskbar":
-            continue
-        ctype = str(item.get("control_type") or "").lower()
-        if ctype not in ("button", "splitbutton", "menuitem"):
-            continue
-        nx = int(item.get("norm_x") or 0)
-        ny = int(item.get("norm_y") or 0)
-        if nx < 700 or ny < 700:
-            continue
-        low = str(item.get("name") or "").strip().lower()
-        aid = str(item.get("automation_id") or "").strip().lower()
-        if "voice message" in low or "voice note" in low or "microphone" in low or low == "mic" or "ptt" in aid or "voice" in aid:
-            mic_btn = item
-            break
-        if low in ("send", "send message") or low.startswith("send ") or "send" in aid:
-            send_btn = item
+    roles = ("button", "splitbutton", "menuitem")
+    send_btn = actions.unique(uia_items, r"Send(?: message)?", roles)
+    mic_btn = actions.unique(uia_items, r"(?:Record (?:a )?)?(?:voice message|voice note|microphone|mic)", roles)
     return mic_btn, send_btn
 
 
@@ -1545,24 +1480,6 @@ _FAST_WHATSAPP_IMPLICIT_MSG_RE = re.compile(
     re.IGNORECASE,
 )
 
-_FAST_BROWSER_SEARCH_RE = re.compile(
-    r"^(?:(?:in|on)\s+(?P<pre_browser>(?:microsoft\s+)?edge|(?:google\s+)?chrome|mozilla\s+firefox|firefox|brave|browser)\s*,?\s*)?"
-    r"(?:open|launch|start|use|switch\s+to)\s+(?:a\s+|the\s+|my\s+)?"
-    r"(?:(?:a\s+)?new\s+(?:browser\s+)?tab\s+(?:in|on)\s+(?:the\s+|my\s+)?)?"
-    r"(?P<browser>(?:microsoft\s+)?edge|(?:google\s+)?chrome|mozilla\s+firefox|firefox|brave|(?:new\s+)?browser(?:\s+tab)?|new\s+tab)"
-    r"\s*(?:,?\s*(?:and|then|to)\s+|\s*;\s*)"
-    r"(?P<verb>search(?:\s+for)?|look\s+up|google|bing|find|go\s+to|navigate\s+to|visit|open|browse(?:\s+to)?)\s+"
-    r"(?P<query>.+?)[.!?]*$",
-    re.IGNORECASE | re.DOTALL,
-)
-
-_FAST_BROWSER_SEARCH_REV_RE = re.compile(
-    r"^(?P<verb>search(?:\s+for)?|look\s+up|google|bing|go\s+to|navigate\s+to|visit)\s+"
-    r"(?P<query>.+?)\s+(?:in|on|using|via)\s+(?:the\s+|my\s+)?"
-    r"(?P<browser>(?:microsoft\s+)?edge|(?:google\s+)?chrome|mozilla\s+firefox|firefox|brave|browser)[.!?]*$",
-    re.IGNORECASE | re.DOTALL,
-)
-
 _PIXEL_VISION_GOAL_RE = re.compile(
     r"\b(?:drag|slider|seek|scrub|draw|paint|canvas|crop|highlight|circle|bounding|maze|captcha|scroll\s+bar)\b",
     re.IGNORECASE,
@@ -1589,21 +1506,6 @@ def _resolve_browser_launch(browser_hint: str) -> tuple[str, str]:
         launch = str((tgt or {}).get("launch") or "")
         return "Microsoft Edge", launch if launch.lower().endswith(".exe") else "msedge.exe"
     return "Browser", ""
-
-
-def _build_browser_url(query: str, verb: str) -> str:
-    """Turn a browser search query or domain/URL into a ready-to-launch HTTPS URL."""
-    q = _strip_matching_quotes(" ".join((query or "").split()).strip())
-    q = _FAST_TRAIL_ENTER_RE.sub("", q).strip()
-    q = re.sub(r"\s+in\s+(?:a\s+)?new\s+tab$", "", q, flags=re.IGNORECASE).strip()
-    if re.match(r"^https?://", q, re.IGNORECASE):
-        return q
-    is_nav = bool(re.match(r"^(?:go\s+to|navigate\s+to|visit|open|browse(?:\s+to)?)$", verb.strip(), re.I))
-    if " " not in q and re.match(r"^[a-z0-9.-]+\.[a-z]{2,}(?:/.*)?$", q, re.I):
-        return f"https://{q}"
-    if is_nav and " " not in q and "." in q:
-        return f"https://{q}"
-    return f"https://www.google.com/search?q={urllib.parse.quote_plus(q)}"
 
 
 def _find_open_hwnd_for_target(
@@ -1652,9 +1554,49 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
     if not cleaned:
         return None
 
-    os_skill = skydive_os_skills.parse_os_skill_intent(cleaned, allow_ollama_router=False)
+    cleaned = re.sub(r"^(?:(?:hey )?sky ?dive[, ]+|please[, ]+|(?:can|could|would) you )+", "", cleaned, flags=re.I)
+    if re.fullmatch(
+        r"(?:(?:click|tap|press|hit) (?:the )?(?:x|close button)|close (?:it|this|the (?:photo|picture|image|pdf|document|attachment|media|viewer|preview)))\s*[.!?]*",
+        cleaned, re.I,
+    ):
+        foreground = skydive_win32.get_foreground_window_info()
+        if str(foreground.get("process_name") or "").lower().startswith("whatsapp"):
+            return {"kind": "whatsapp_close_media"}
+    if (re.search(r"\bwhats[ '’]?app\b", cleaned, re.I)
+            and re.match(r"^(?:click|tap|press|hit|close|dismiss)\b", cleaned, re.I)
+            and re.search(r"\b(?:photo|picture|image|pdf|document|attachment|media|viewer|preview)\b", cleaned, re.I)
+            and re.search(r"\b(?:close|dismiss|x)\b", cleaned, re.I)):
+        return {"kind": "whatsapp_close_media"}
+    # Preserve spaces inside quoted drafts when normalizing spoken command syntax.
+    literal = re.search(r'"([^"\r\n]+)"|“([^”\r\n]+)”', goal)
+    if literal:
+        cleaned = cleaned.replace(" ".join(literal[0].split()), literal[0], 1)
+    implicit_wa = (re.match(r"^(?:(?:now|and|then|next|also)[, ]+)*(?:send|type|message|text|write|draft|enter|dm|open (?:the )?chat|(?:click|tap)(?: on)? (?:the )?chat)\b", cleaned, re.I)
+                   and not _WA_NON_WHATSAPP_APP_RE.search(cleaned)
+                   and not re.search(r"\bwhats[ '’]?app\b", cleaned, re.I)
+                   and (_is_whatsapp(skydive_win32.get_foreground_window_info())
+                        or (get_pending_whatsapp_draft() or {}).get("action") == "message"))
+    social = actions.parse_social(cleaned, whatsapp_active=bool(implicit_wa))
+    if social:
+        if _has_high_risk_text(social.get("message", "")) or re.search(r"\b(?:otp|pin)\b", social.get("message", ""), re.I):
+            return {"kind": "social_unclear", "reason": "Please enter sensitive text directly in the app."}
+        if social["kind"].startswith("whatsapp"):
+            social["contact"] = _normalize_whatsapp_contact(social["contact"])
+            if re.fullmatch(r"(?:it|that|the same(?: message| text| msg)?|that message)", social["message"], re.I):
+                return {"kind": "social_unclear", "reason": "Please give the exact text for the new contact."}
+            social["message"], _ = _normalize_whatsapp_message(social["message"])
+            if not social["contact"] or re.search(r"\b(?:and|then|someone|somebody|another person|him|her|them)\b", social["contact"], re.I):
+                return {"kind": "social_unclear", "reason": "Please give one full contact name."}
+            social["target"] = {"name": "whatsapp beta"}
+        return social
+    # "Find on this page" remains a desktop skill. Explicit providers take precedence.
+    prefer_web = re.match(r"^(?:find|bring up) ", cleaned, re.I) and skydive_browser.parse_browser(cleaned)
+    os_skill = None if prefer_web else skydive_os_skills.parse_os_skill_intent(cleaned, allow_ollama_router=False)
     if os_skill is not None:
-        skydive_opensky.local_router.reset()
+        if os_skill["skill"] == "scroll":
+            skydive_opensky.local_router.record_scroll(os_skill["args"]["direction"])
+        else:
+            skydive_opensky.local_router.reset()
         return {"kind": "os_skill", "os_skill": os_skill}
 
     core = _FAST_POLITE_PREFIX_RE.sub("", cleaned).strip()
@@ -1663,19 +1605,20 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
 
     # 0a. Instant Confirm / Cancel / Edit for drafted WhatsApp messages (<200ms)
     pending_draft = get_pending_whatsapp_draft()
-    if _FAST_WA_CONFIRM_RE.match(core) and (
-        pending_draft is not None
-        or re.search(r"\b(?:whatsapp|draft|confirm\s+and\s+send|send\s+the\s+draft(?:ed)?\s+message)\b", core, re.I)
-        or skydive_os_skills._find_matching_window("whatsapp", exclude_veritas=True) is not None
-    ):
-        skydive_opensky.local_router.reset()
-        return {"kind": "whatsapp_confirm", "action": "send"}
+    if _FAST_WA_CONFIRM_RE.fullmatch(core):
+        action = (pending_draft or {}).get("action")
+        if action:
+            if (re.search(r"\bcall\b", core, re.I) and action not in ("voice", "video")
+                    or re.search(r"\bpost\b", core, re.I) and action != "comment"
+                    or re.search(r"\bsend\b", core, re.I) and action in ("voice", "video")
+                    or re.search(r"\b(?:whatsapp|message)\b", core, re.I) and action == "comment"):
+                return {"kind": "social_unclear", "reason": "That confirmation does not match the pending action."}
+        return {"kind": "whatsapp_confirm", "action": "send", "id": (pending_draft or {}).get("id", "")}
 
-    if pending_draft is not None and _FAST_WA_CANCEL_RE.match(core):
-        skydive_opensky.local_router.reset()
-        return {"kind": "whatsapp_confirm", "action": "cancel"}
+    if _FAST_WA_CANCEL_RE.match(core) and (pending_draft or core.lower() == "cancel draft"):
+        return {"kind": "whatsapp_confirm", "action": "cancel", "id": (pending_draft or {}).get("id", "")}
 
-    if pending_draft is not None:
+    if pending_draft is not None and pending_draft["action"] == "message":
         m_edit = _FAST_WA_EDIT_RE.match(core)
         if m_edit:
             new_msg, _ = _normalize_whatsapp_message(m_edit.group("new_msg") or "")
@@ -1683,9 +1626,10 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
                 skydive_opensky.local_router.reset()
                 return {
                     "kind": "whatsapp_send",
-                    "target": pending_draft["target"] or resolve_app_or_folder_target("whatsapp beta") or resolve_app_or_folder_target("whatsapp"),
+                    "target": pending_draft["target"],
                     "contact": pending_draft["contact"],
                     "message": new_msg,
+                    "editing": pending_draft,
                 }
 
     core = _FAST_CONVERSATIONAL_GLUE_RE.sub("", core).strip()
@@ -1705,13 +1649,11 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
             or "chat" in core_low
         ):
             app_name = (m_wa_mic.group("app1") or "whatsapp beta").strip()
-            wa_target = resolve_app_or_folder_target(app_name) or resolve_app_or_folder_target("whatsapp")
-            if wa_target is not None:
-                skydive_opensky.local_router.reset()
-                return {
-                    "kind": "whatsapp_mic",
-                    "target": wa_target,
-                }
+            skydive_opensky.local_router.reset()
+            return {
+                "kind": "whatsapp_mic",
+                "target": {"name": app_name},
+            }
 
     # Instant WhatsApp Beta / WhatsApp Desktop messaging OR open-chat workflow (<1.2s)
     m_wa_search = _FAST_WHATSAPP_SEARCH_SEND_RE.match(core)
@@ -1728,15 +1670,13 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
             raw_msg,
             re.I,
         ):
-            wa_target = resolve_app_or_folder_target(app_name) or resolve_app_or_folder_target("whatsapp")
-            if wa_target is not None:
-                skydive_opensky.local_router.reset()
-                return {
-                    "kind": "whatsapp_send",
-                    "target": wa_target,
-                    "contact": raw_contact,
-                    "message": raw_msg,
-                }
+            skydive_opensky.local_router.reset()
+            return {
+                "kind": "whatsapp_send",
+                "target": {"name": app_name},
+                "contact": raw_contact,
+                "message": raw_msg,
+            }
 
     m_wa = _FAST_WHATSAPP_SEND_RE.match(core)
     if m_wa:
@@ -1752,15 +1692,13 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
             raw_msg,
             re.I,
         ):
-            wa_target = resolve_app_or_folder_target(app_name) or resolve_app_or_folder_target("whatsapp")
-            if wa_target is not None:
-                skydive_opensky.local_router.reset()
-                return {
-                    "kind": "whatsapp_send",
-                    "target": wa_target,
-                    "contact": raw_contact,
-                    "message": raw_msg,
-                }
+            skydive_opensky.local_router.reset()
+            return {
+                "kind": "whatsapp_send",
+                "target": {"name": app_name},
+                "contact": raw_contact,
+                "message": raw_msg,
+            }
 
     m_wa_chat = _FAST_WHATSAPP_CHAT_RE.match(core)
     if m_wa_chat:
@@ -1771,29 +1709,25 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
             and not _FAST_CHAINED_EXTRA_RE.search(raw_contact)
             and not re.search(r"\b(?:and|then)\s+(?:send|write|type|message|call)\b", raw_contact, re.I)
         ):
-            wa_target = resolve_app_or_folder_target(app_name) or resolve_app_or_folder_target("whatsapp")
-            if wa_target is not None:
-                skydive_opensky.local_router.reset()
-                return {
-                    "kind": "whatsapp_send",
-                    "target": wa_target,
-                    "contact": raw_contact,
-                    "message": "",
-                }
+            skydive_opensky.local_router.reset()
+            return {
+                "kind": "whatsapp_send",
+                "target": {"name": app_name},
+                "contact": raw_contact,
+                "message": "",
+            }
 
     m_wa_active_type = _FAST_WHATSAPP_TYPE_ACTIVE_CHAT_RE.match(core)
     if m_wa_active_type:
         raw_msg, _ = _normalize_whatsapp_message(m_wa_active_type.group("msg") or "")
         if raw_msg and not _has_high_risk_text(raw_msg):
             app_name = (m_wa_active_type.group("app") or "whatsapp beta").strip()
-            wa_target = resolve_app_or_folder_target(app_name) or resolve_app_or_folder_target("whatsapp")
-            if wa_target is not None:
-                skydive_opensky.local_router.reset()
-                return {
-                    "kind": "whatsapp_type_active",
-                    "target": wa_target,
-                    "message": raw_msg,
-                }
+            skydive_opensky.local_router.reset()
+            return {
+                "kind": "whatsapp_type_active",
+                "target": {"name": app_name},
+                "message": raw_msg,
+            }
 
     m_wa_implicit = _FAST_WHATSAPP_IMPLICIT_MSG_RE.match(core)
     if m_wa_implicit and not _WA_NON_WHATSAPP_APP_RE.search(core):
@@ -1803,15 +1737,13 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
             and not _FAST_CHAINED_EXTRA_RE.search(raw_contact)
             and not re.search(r"\b(?:and|then)\s+(?:send|write|type|message|call)\b", raw_contact, re.I)
         ):
-            wa_target = resolve_app_or_folder_target("whatsapp beta") or resolve_app_or_folder_target("whatsapp")
-            if wa_target is not None:
-                skydive_opensky.local_router.reset()
-                return {
-                    "kind": "whatsapp_send",
-                    "target": wa_target,
-                    "contact": raw_contact,
-                    "message": "",
-                }
+            skydive_opensky.local_router.reset()
+            return {
+                "kind": "whatsapp_send",
+                "target": {"name": "whatsapp beta"},
+                "contact": raw_contact,
+                "message": "",
+            }
 
     if _has_high_risk_text(cleaned):
         return None
@@ -1838,26 +1770,19 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
         skydive_opensky.local_router.reset()
         return {"kind": "search_clear_x", "app": app_q}
 
-    # Instant Browser search or URL open (<400ms via direct URL launch — no VLM turns)
-    m_bs = _FAST_BROWSER_SEARCH_RE.match(core) or _FAST_BROWSER_SEARCH_REV_RE.match(core)
-    if m_bs:
-        pre_browser = (m_bs.groupdict().get("pre_browser") or "").strip()
-        main_browser = (m_bs.group("browser") or "").strip()
-        browser_hint = pre_browser if (pre_browser and main_browser.lower() in ("new tab", "browser", "new browser tab")) else main_browser
-        verb = (m_bs.group("verb") or "search").strip()
-        raw_query = _strip_matching_quotes((m_bs.group("query") or "").strip())
-        raw_query = _FAST_TRAIL_ENTER_RE.sub("", raw_query).strip()
-        if raw_query and not _FAST_CHAINED_EXTRA_RE.search(raw_query) and not _has_high_risk_text(raw_query):
-            browser_name, browser_launch = _resolve_browser_launch(browser_hint)
-            url = _build_browser_url(raw_query, verb)
-            skydive_opensky.local_router.reset()
-            return {
-                "kind": "browser_search",
-                "browser_name": browser_name,
-                "browser_launch": browser_launch,
-                "query": raw_query,
-                "url": url,
-            }
+    youtube_play = skydive_browser.parse_youtube_play(core)
+    if youtube_play and (re.search(r"you\s*tube", core, re.I) or re.search(
+        r"(?:^|\s|[-|])YouTube(?:\s|$)",
+        str(skydive_win32.get_foreground_window_info().get("title", "")), re.I)):
+        skydive_opensky.local_router.reset()
+        return youtube_play
+
+    web = skydive_browser.parse_browser(_FAST_TRAIL_ENTER_RE.sub("", core))
+    if web:
+        if web["kind"] == "browser_search":
+            web["browser_name"], web["browser_launch"] = _resolve_browser_launch(web.pop("browser"))
+        skydive_opensky.local_router.reset()
+        return web
 
     # 0d. Screen-First Smart Target Click (left/right/double click across UIA web/OS/popups + RapidOCR)
     if not re.search(r"\b(?:and|then)\s+(?:type|write|enter|input|delete|copy|paste|scroll|send|click|double[- ]?click|right[- ]?click)\b", core, re.IGNORECASE):
@@ -1927,9 +1852,12 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
                 clean_tgt = "Follow"
             elif verb.startswith("subscribe"):
                 clean_tgt = "Subscribe"
+            clean_tgt = re.sub(r"^(?:the )?(?:button|option|icon) (?:called |labeled |labelled )?", "", clean_tgt, flags=re.I)
+            clean_tgt = re.sub(r"^(?:that says|called|labeled|labelled|named) ", "", clean_tgt, flags=re.I)
+            clean_tgt = _strip_matching_quotes(clean_tgt)
             if (
                 clean_tgt
-                and len(clean_tgt) >= 2
+                and len(clean_tgt) >= 1
                 and not re.match(r"^(?:all|it|this|that|at\s+the\s+end)\b", clean_tgt, re.IGNORECASE)
             ):
                 return {
@@ -2152,6 +2080,211 @@ async def _async_abortable_sleep(runtime: ActiveSessionRuntime, seconds: float) 
         return runtime.abort_flag.is_set()
 
 
+def _address_focused(controls: list[dict]) -> bool:
+    return any(c.get("focused") and c.get("editable") and c.get("control_type") != "document"
+               and re.search(r"address|search or enter|omnibox", c.get("name", ""), re.I)
+               for c in controls)
+
+
+def _open_browser_tab(launch: str, url: str, fg: dict, runtime: ActiveSessionRuntime) -> dict:
+    """Keep the active browser profile. Only type after observing a newly focused address bar."""
+    if runtime.abort_flag.is_set() or not skydive_browser.safe_destination(url):
+        return {"launched": False}
+    proc = str(fg.get("process_name", "")).lower()
+    if (proc in _BROWSER_PROC_NAMES and Path(launch).name.lower() == proc and fg.get("hwnd")
+            and skydive_win32.get_foreground_window_info().get("hwnd") == fg["hwnd"]):
+        skydive_win32.send_hotkey(["ctrl", "t"])
+        for _ in range(4):
+            if runtime.abort_flag.wait(0.12):
+                return {"aborted": True}
+            now = skydive_win32.get_foreground_window_info()
+            if now.get("hwnd") != fg["hwnd"]:
+                break
+            if now == fg or not re.match(r"^(?:new tab|start page|speed dial|new private tab)\b", now.get("title", ""), re.I):
+                continue
+            controls = capture_uia_controls_sync(max_items=12, timeout_sec=0.65)
+            if _address_focused(controls):
+                if not runtime.abort_flag.is_set() and skydive_win32.get_foreground_window_info() == now:
+                    sent = skydive_win32.send_unicode_text(
+                        url, press_enter=True, clear_before=True, abort_flag=runtime.abort_flag)
+                    return {"method": "new_tab", "launched": sent.get("typed", False)}
+                break
+    # OS URL handoff preserves existing pages even if browser UIA is unavailable.
+    if runtime.abort_flag.is_set():
+        return {"aborted": True}
+    if launch:
+        return skydive_win32.launch_target(launch, url)
+    return skydive_win32.launch_target(url)
+
+
+def _browser_history(direction: str, fg: dict, w: int, h: int, runtime: ActiveSessionRuntime) -> dict:
+    """Open a toolbar history destination in another tab, leaving the active tab intact."""
+    stopped = {"ok": False, "summary": "No available browser history destination. Kept the current tab."}
+    if _is_veritas_browser_window(fg.get("title", ""), fg["process_name"].lower()):
+        return stopped
+    controls = capture_uia_controls_sync(max_items=140, timeout_sec=1.1)
+    bars = [c for c in controls if c.get("source") == "foreground" and c.get("editable")
+            and "address" in c.get("name", "").lower()]
+    buttons = [c for c in controls if c.get("source") == "foreground" and c.get("enabled", True)
+               and c.get("control_type") == "button" and re.match(rf"^{direction}\b", c["name"], re.I)
+               and any(abs(c["norm_y"]-bar["norm_y"]) < 16 and c["norm_x"] < bar["norm_x"] for bar in bars)]
+    if len(buttons) != 1 or runtime.abort_flag.is_set() or skydive_win32.get_foreground_window_info() != fg:
+        return stopped
+    x = denormalize_x(buttons[0]["norm_x"], w)
+    y = denormalize_y(buttons[0]["norm_y"], h)
+    _activate_link(x, y)
+    return {"ok": True, "action": "click", "summary": f"Requested {direction} in a new tab."}
+
+
+def _activate_link(x: int, y: int) -> None:
+    try:
+        skydive_win32.key_down("ctrl")
+        skydive_win32.key_down("shift")
+        skydive_win32.click_mouse(x, y)
+    finally:
+        try:
+            skydive_win32.key_up("shift")
+        finally:
+            skydive_win32.key_up("ctrl")
+
+
+_SEARCH_TITLE = re.compile(r"google search| - (?:microsoft )?bing|duckduckgo|search results|^repositories\b", re.I)
+# A short-lived hint helps distinguish several open results tabs without storing browser history.
+_recent_search: tuple[float, int, str] | None = None
+
+
+def _matches_page(title: str, expected: str) -> bool:
+    return " ".join(expected.casefold().split()) in " ".join(title.casefold().split())
+
+
+async def _focus_search_page(runtime: ActiveSessionRuntime, fg: dict, w: int, h: int) -> str | None:
+    """A typed follow-up may come from Skydive itself. Only switch to one unambiguous result tab."""
+    items = await asyncio.to_thread(capture_uia_controls_sync, max_items=168, timeout_sec=1.1)
+    tabs = [i for i in items if i.get("control_type") in ("tab", "tabitem")
+            and i.get("source") == "foreground" and _SEARCH_TITLE.search(i.get("name", ""))]
+    recent = _recent_search
+    if recent and recent[1] == fg.get("hwnd") and time.monotonic() - recent[0] < 180:
+        tabs = [i for i in items if i.get("control_type") in ("tab", "tabitem")
+                and i.get("source") == "foreground" and _matches_page(i.get("name", ""), recent[2])]
+    if len(tabs) != 1 or runtime.abort_flag.is_set() or skydive_win32.get_foreground_window_info() != fg:
+        return None
+    tab = tabs[0]
+    x, y = denormalize_x(tab["norm_x"], w), denormalize_y(tab["norm_y"], h)
+    runtime.last_agent_cursor = (x, y)
+    await asyncio.to_thread(skydive_win32.click_mouse, x, y)
+    return tab["name"]
+
+
+async def _open_result_link(runtime: ActiveSessionRuntime, label: str, expected: str,
+                            screen_w: int, screen_h: int) -> dict | None:
+    """Require two consistent observations of the link and the same foreground page."""
+    deadline = time.monotonic() + (7 if expected else 3)
+    previous = None
+    switched = False
+    target_page = None
+    initial = True
+    while time.monotonic() < deadline:
+        if runtime.abort_flag.is_set() or (not initial and await _async_abortable_sleep(runtime, .025 if previous and previous[1] else .12)):
+            break
+        initial = False
+        fg = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
+        proc = str(fg.get("process_name", "")).lower()
+        title = str(fg.get("title", ""))
+        if target_page and target_page != (fg.get("hwnd"), title):
+            break
+        if proc not in _BROWSER_PROC_NAMES:
+            if expected:
+                continue
+            break
+        if _is_veritas_browser_window(title, proc):
+            if not expected and not switched:
+                switched = await _focus_search_page(runtime, fg, screen_w, screen_h)
+                if not switched:
+                    break
+            continue
+        if switched and not _matches_page(title, re.split(r" - (?:Memory usage|Sleeping tab)|, tab ", switched)[0]):
+            continue
+        if expected and not _matches_page(title, expected):
+            continue
+        target_page = (fg.get("hwnd"), title)
+        items = await asyncio.to_thread(capture_uia_controls_sync, max_items=168, timeout_sec=1.1, browser_links=True)
+        if expected == "Repositories" and re.fullmatch(r"[\w.-]+", label):
+            hit = skydive_browser.repository_link(items, label)
+        else:
+            hit = skydive_browser.choose_link(items, label, search_page=bool(
+                _SEARCH_TITLE.search(title) or expected))
+        current = (fg, hit)
+        if hit and previous == current:
+            x, y = denormalize_x(hit["norm_x"], screen_w), denormalize_y(hit["norm_y"], screen_h)
+            if runtime.abort_flag.is_set() or skydive_win32.get_foreground_window_info() != fg:
+                break
+            if hit.get("href"):
+                result = await asyncio.to_thread(_open_browser_tab, proc, hit["href"], fg, runtime)
+                if not result.get("launched"):
+                    return None
+                # Redirects and signed links can contain private parameters. Keep them out of receipts.
+                hit = {k: v for k, v in hit.items() if k != "href"}
+            else:
+                runtime.last_agent_cursor = (x, y)
+                await asyncio.to_thread(_activate_link, x, y)
+            return hit
+        previous = current
+    return None
+
+
+async def _play_visible_youtube_video(runtime: ActiveSessionRuntime, ordinal: str, title: str,
+                                      screen_w: int, screen_h: int) -> dict | None:
+    """Click a verified video in the current YouTube tab without opening its URL."""
+    fg = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
+    proc = str(fg.get("process_name", "")).lower()
+    if proc not in _BROWSER_PROC_NAMES or runtime.abort_flag.is_set():
+        return None
+    if _is_veritas_browser_window(str(fg.get("title", "")), proc):
+        tabs = await asyncio.to_thread(capture_uia_controls_sync, 160, .65)
+        tab = actions.unique(tabs, r"(?:.+ - )?YouTube(?:[, ].*)?", ("tab", "tabitem"))
+        if not tab or runtime.abort_flag.is_set() or skydive_win32.get_foreground_window_info() != fg:
+            return None
+        await asyncio.to_thread(skydive_win32.click_mouse, denormalize_x(tab["norm_x"], screen_w),
+                                denormalize_y(tab["norm_y"], screen_h), "left", 1, 0.0)
+        for _ in range(10):
+            if await _async_abortable_sleep(runtime, .035):
+                return None
+            active = skydive_win32.get_foreground_window_info()
+            if active.get("hwnd") != fg.get("hwnd"):
+                return None
+            if active != fg:
+                fg = active
+                break
+    if (_is_veritas_browser_window(str(fg.get("title", "")), proc)
+            or not re.search(r"(?:^|\s|[-|])YouTube(?:\s|$)", str(fg.get("title", "")), re.I)):
+        return None
+    for attempt in range(2):
+        if runtime.abort_flag.is_set():
+            return None
+        items = await asyncio.to_thread(capture_uia_controls_sync, max_items=240,
+                                        timeout_sec=1.15, browser_links=True)
+        hit = skydive_browser.choose_youtube_video(items, ordinal, title)
+        if not hit and not items and not attempt:
+            continue
+        if not hit and not title and ordinal in ("first", "top"):
+            buttons = await asyncio.to_thread(capture_uia_controls_sync, max_items=80, timeout_sec=0.5,
+                                              foreground_only=True)
+            play = [item for item in buttons if item.get("source") == "foreground"
+                    and item.get("control_type") == "button" and item.get("enabled", True)
+                    and re.fullmatch(r"play(?: video)?", str(item.get("name", "")), re.I)
+                    and 0 < item.get("norm_x", 0) < 999 and 0 < item.get("norm_y", 0) < 999]
+            hit = play[0] if len(play) == 1 else None
+        if hit:
+            if runtime.abort_flag.is_set() or skydive_win32.get_foreground_window_info() != fg:
+                return None
+            x, y = denormalize_x(hit["norm_x"], screen_w), denormalize_y(hit["norm_y"], screen_h)
+            runtime.last_agent_cursor = (x, y)
+            await asyncio.to_thread(skydive_win32.click_mouse, x, y, "left", 1, 0.0)
+            return {k: v for k, v in hit.items() if k != "href"}
+        break
+    return None
+
+
 async def _try_fast_path_v2(
     session_id: str,
     runtime: ActiveSessionRuntime,
@@ -2224,7 +2357,25 @@ async def _try_fast_path_v2(
         return None
 
     parsed = await asyncio.to_thread(_parse_fast_path_intent, goal)
+    if parsed and parsed["kind"] == "whatsapp_confirm" and runtime.pending_action_id is not None:
+        parsed["id"] = runtime.pending_action_id
+    pending = get_pending_whatsapp_draft()
+    if (not parsed or parsed["kind"] != "whatsapp_confirm") and re.fullmatch(
+        r"(?:please )?(?:(?:click|tap|press|hit)(?: on)? (?:the )?)?(?:send(?: message)?|post|comment|enter|(?:voice |video |audio )?call)(?: now)?(?: button)?(?: (?:in|on) whatsapp(?: beta)?)?[.!?]*",
+        goal.strip(), re.I,
+    ) and (pending or re.search(r"whatsapp", goal, re.I) or _is_whatsapp(skydive_win32.get_foreground_window_info())):
+        return {"used_model": "screen-first", "step_count": 0,
+                "final_summary": "Review the pending action and say 'confirm' or 'cancel'." if pending else
+                "Specify the WhatsApp contact and message or call type first, then confirm separately."}
+    if parsed and (parsed["kind"] == "direct_type" and _is_whatsapp(skydive_win32.get_foreground_window_info())
+                   or parsed["kind"] == "open_and_type" and "whatsapp" in parsed["target"]["name"].lower()):
+        parsed = {"kind": "whatsapp_type_active", "message": parsed["text"], "target": parsed.get("target")}
     if parsed is None:
+        if (re.search(r"\bwhats[ '’]?app\b", goal, re.I) or
+                _is_whatsapp(skydive_win32.get_foreground_window_info())) and re.search(
+            r"\b(?:contact|chat|message|msg|text|send|call|photo|picture|pdf|media|viewer)\b", goal, re.I):
+            return {"used_model": "screen-first", "step_count": 0, "ok": False,
+                    "final_summary": "I could not verify that WhatsApp action. Say the exact contact and message or call type."}
         ollama_skill = await asyncio.to_thread(
             skydive_os_skills.parse_os_skill_intent,
             goal,
@@ -2235,7 +2386,7 @@ async def _try_fast_path_v2(
     if parsed is None:
         return None
 
-    if require_safety_confirmations and parsed["kind"] not in ("os_skill", "opensky_local", "whatsapp_send"):
+    if require_safety_confirmations and parsed["kind"] not in ("os_skill", "opensky_local", "whatsapp_send", "whatsapp_confirm", "whatsapp_call", "whatsapp_close_media", "youtube_comment", "social_unclear"):
         check_fn = "launch_target" if parsed["kind"] == "open_target" else "type"
         flagged, _ = _requires_strict_policy_confirmation(
             check_fn,
@@ -2342,57 +2493,84 @@ async def _try_fast_path_v2(
         )
         return {"used_model": used_model, "step_count": 1, "final_summary": summary}
 
-    if kind == "browser_search":
-        browser_name = str(parsed["browser_name"])
-        browser_launch = str(parsed["browser_launch"])
-        url = str(parsed["url"])
-        q_label = str(parsed["query"])
+    if kind == "youtube_play":
         t0 = time.perf_counter()
-        if show_overlay:
-            overlay_controller.show_status(
-                f"VERITAS SKYDIVE · Searching in {browser_name} · ESC x2 ABORT",
-                color="#14b8a6",
-                visible=True,
-                ttl_ms=8000,
-            )
-        if not browser_launch:
-            wins_open = await asyncio.to_thread(list_open_windows_sync, 12)
-            for w in wins_open:
-                p_low = str(w.get("process") or "").lower()
-                t_low = str(w.get("title") or "").lower()
-                if p_low in _BROWSER_PROC_NAMES and "veritas" not in t_low and "127.0.0.1:5173" not in t_low:
-                    browser_launch = p_low
-                    browser_name = p_low.removesuffix(".exe").title()
-                    break
-        launch_res = (
-            await asyncio.to_thread(skydive_win32.launch_target, browser_launch, url)
-            if browser_launch
-            else await asyncio.to_thread(skydive_win32.launch_target, url)
-        )
-        await _async_abortable_sleep(runtime, 0.20)
-        fg_after = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
-        fg_title = str(fg_after.get("title") or "").lower()
-        if "veritas" in fg_title or "127.0.0.1:5173" in fg_title:
-            wins_after = await asyncio.to_thread(list_open_windows_sync, 8)
-            for w in wins_after:
-                p_low = str(w.get("process") or "").lower()
-                t_low = str(w.get("title") or "").lower()
-                if p_low in _BROWSER_PROC_NAMES and "veritas" not in t_low and w.get("hwnd"):
-                    await asyncio.to_thread(skydive_win32.window_show_command, "focus", int(w["hwnd"]))
-                    break
-        latency_ms = int((time.perf_counter() - t0) * 1000)
-        await _record_step(
-            1,
-            "browser_search",
-            {"browser": browser_name, "query": q_label, "url": url, **launch_res},
-            f"Open {browser_name} -> {url}",
-            latency_ms,
-        )
-        return {
-            "used_model": "win32-browser-fast",
-            "step_count": 1,
-            "final_summary": f"Opened {browser_name} directly to '{q_label}' ({url}).",
-        }
+        hit = await _play_visible_youtube_video(runtime, parsed["ordinal"], parsed["title"], screen_w, screen_h)
+        if not hit:
+            return {"used_model": "youtube-uia", "step_count": 0, "ok": False,
+                    "final_summary": "Could not uniquely identify a visible video in the active YouTube tab. No click was made."}
+        await _record_step(1, "click", {"target": hit["name"], "source": "youtube-uia", "same_tab": True},
+                           f"Click visible YouTube video: {hit['name']}",
+                           int((time.perf_counter() - t0) * 1000),
+                           norm_x=hit["norm_x"], norm_y=hit["norm_y"])
+        return {"used_model": "youtube-uia", "step_count": 1,
+                "final_summary": f"Clicked '{hit['name']}' in the current YouTube tab. Playback response not verified."}
+
+    if (kind == "screen_click" and parsed["button"] == "left" and parsed["clicks"] == 1
+            and not parsed.get("app_hint") and not re.search(r"\b(button|menu|icon|tab|field|box)\b", goal, re.I)):
+        fg = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
+        if (str(fg.get("process_name", "")).lower() in _BROWSER_PROC_NAMES
+                and _SEARCH_TITLE.search(str(fg.get("title", "")))):
+            kind = "browser_link"
+            parsed["label"] = parsed["target_text"]
+    if kind == "direct_type" and parsed.get("press_enter"):
+        fg = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
+        proc = str(fg.get("process_name", "")).lower()
+        if proc in _BROWSER_PROC_NAMES:
+            controls = await asyncio.to_thread(capture_uia_controls_sync, max_items=16, timeout_sec=0.8)
+            if _address_focused(controls):
+                query = parsed["text"]
+                parsed = {"url": skydive_browser.browser_url(query, "search"), "browser_launch": proc,
+                          "search_term": "", "query": query}
+                kind = "browser_search"
+    if kind in ("browser_search", "browser_link"):
+        steps = 0
+        summary = ""
+        expected = ""
+        if kind == "browser_search":
+            url = parsed["url"]
+            t0 = time.perf_counter()
+            fg = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
+            proc = str(fg.get("process_name", "")).lower()
+            launch = parsed["browser_launch"] or (proc if proc in _BROWSER_PROC_NAMES else "")
+            if runtime.abort_flag.is_set():
+                return None
+            result = await asyncio.to_thread(_open_browser_tab, launch, url, fg, runtime)
+            if runtime.abort_flag.is_set():
+                return None
+            await _async_abortable_sleep(runtime, 0.25)
+            steps = 1
+            await _record_step(1, "browser_search", {"url": url, "browser": launch, **result},
+                               f"Open {url} in a new tab", int((time.perf_counter() - t0) * 1000))
+            if not result.get("launched"):
+                return {"used_model": "win32-browser-fast", "step_count": steps, "ok": False,
+                        "final_summary": "Navigation stopped before the URL was submitted."}
+            summary = f"Requested a new tab for {url}."
+            global _recent_search
+            repo_list = url.startswith("https://github.com/repos?") or url == "https://github.com/repos"
+            expected = "Repositories" if repo_list else parsed["search_term"] or parsed["query"]
+            site_hint = (urllib.parse.urlsplit(url).hostname or "").lower().split(".")
+            site_hint = site_hint[-2] if len(site_hint) > 1 else ""
+            if not parsed["search_term"] and not repo_list and site_hint:
+                expected = site_hint
+            if expected:
+                current = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
+                _recent_search = (time.monotonic(), current.get("hwnd"), expected)
+            else:
+                _recent_search = None
+        label = parsed.get("follow") or parsed.get("label")
+        if label:
+            t0 = time.perf_counter()
+            hit = await _open_result_link(runtime, label, expected, screen_w, screen_h)
+            if hit:
+                steps += 1
+                await _record_step(steps, "click", hit, f"Open link: {hit['name']}",
+                                   int((time.perf_counter() - t0) * 1000),
+                                   norm_x=hit["norm_x"], norm_y=hit["norm_y"])
+                summary += f" Requested the link '{hit['name']}' in a new tab."
+            else:
+                summary += f" Could not identify '{label}' on the active page. No result was clicked."
+        return {"used_model": "win32-browser-fast", "step_count": steps, "ok": not label or bool(hit), "final_summary": summary.strip()}
 
     if kind == "camera_rps":
         t0 = time.perf_counter()
@@ -2465,7 +2643,14 @@ async def _try_fast_path_v2(
             url = str(pact.get("url") or "").strip()
             if not url:
                 return None
-            await asyncio.to_thread(skydive_win32.launch_target, url)
+            fg = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
+            proc = str(fg.get("process_name", "")).lower()
+            if url.lower().startswith(("http://", "https://")):
+                result = await asyncio.to_thread(_open_browser_tab, proc if proc in _BROWSER_PROC_NAMES else "", url, fg, runtime)
+                if not result.get("launched"):
+                    return {"used_model": used_model, "step_count": 0, "final_summary": "Navigation stopped."}
+            else:
+                await asyncio.to_thread(skydive_win32.launch_target, url)
             summary = f"Opened {url} via {pack['name']} App Pack."
         elif pkind == "hotkey":
             keys = [_normalize_win_key(str(k)) for k in (pact.get("keys") or [])]
@@ -2488,11 +2673,13 @@ async def _try_fast_path_v2(
     if kind == "screen_click":
         target_text = str(parsed["target_text"]).strip()
         app_hint = str(parsed.get("app_hint") or "").strip()
-        action_verb = str(parsed.get("action_verb") or "click").strip()
         mouse_btn = str(parsed.get("button") or "left")
         mouse_clicks = int(parsed.get("clicks") or 1)
         t0 = time.perf_counter()
-        if app_hint:
+        original = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
+        if app_hint and app_hint.casefold() not in (
+            str(original.get("title", "")) + " " + str(original.get("process_name", ""))
+        ).casefold():
             win = await asyncio.to_thread(
                 skydive_os_skills._find_matching_window,
                 app_hint,
@@ -2500,48 +2687,60 @@ async def _try_fast_path_v2(
             )
             if win and win.get("hwnd"):
                 await asyncio.to_thread(skydive_win32.window_show_command, "focus", int(win["hwnd"]))
-                await _async_abortable_sleep(runtime, 0.08)
+                original = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
+            if not win or original.get("hwnd") != win.get("hwnd"):
+                return {"used_model": "screen-first", "step_count": 0,
+                        "final_summary": f"Could not focus {app_hint}. No click was made."}
 
-        pre_frame = await asyncio.to_thread(capture_desktop_frame, 1920, 1080, True)
-        hit = await asyncio.to_thread(
-            skydive_grounding.find_screen_target_sync,
-            target_text,
-            pre_frame.png_bytes,
-            screen_w,
-            screen_h,
-            allow_taskbar=("taskbar" in target_text.lower()),
-            prefer_exact_button=(action_verb in ("follow", "subscribe", "press", "click", "tap", "hit", "cancel", "select")),
-        )
-        # If VERITAS was covering a background popup and nothing matched on top, bring top background window forward and rescan
-        if hit is None and not app_hint:
-            bg_win = await asyncio.to_thread(skydive_os_skills._pick_non_veritas_foreground_or_browser)
-            if bg_win and bg_win.get("hwnd"):
-                await asyncio.to_thread(skydive_win32.window_show_command, "focus", int(bg_win["hwnd"]))
-                await _async_abortable_sleep(runtime, 0.10)
-                pre_frame = await asyncio.to_thread(capture_desktop_frame, 1920, 1080, True)
-                hit = await asyncio.to_thread(
-                    skydive_grounding.find_screen_target_sync,
-                    target_text,
-                    pre_frame.png_bytes,
-                    screen_w,
-                    screen_h,
-                    allow_taskbar=False,
-                    prefer_exact_button=True,
-                )
+        def missed(reason):
+            return {"used_model": "screen-first", "step_count": 0, "final_summary": reason}
+
+        taskbar = "taskbar" in target_text.lower()
+        if _is_whatsapp(original) and not taskbar:
+            controls = await asyncio.to_thread(capture_whatsapp_controls_fast_sync,
+                                                original["hwnd"], "named", target_text)
+            hit = skydive_grounding.choose_screen_target(
+                [c for c in controls if c["control_type"] not in ("text", "group")], target_text)
+        else:
+            hit = await asyncio.to_thread(skydive_grounding.find_screen_target_sync,
+                                          target_text, b"", screen_w, screen_h, allow_taskbar=taskbar)
+        if hit is None and not runtime.abort_flag.is_set():
+            frame = await asyncio.to_thread(capture_desktop_frame, 1440, 900, False)
+            try:
+                hit = await asyncio.wait_for(asyncio.to_thread(
+                    skydive_grounding.find_screen_target_sync, target_text, frame.png_bytes,
+                    screen_w, screen_h, allow_taskbar=taskbar), timeout=2.5)
+            except asyncio.TimeoutError:
+                return missed("Text recognition timed out. No click was made.")
+        if not hit or hit.get("ambiguous"):
+            return missed(f"Could not uniquely identify '{target_text}' in the active window. No click was made.")
+        if _is_whatsapp(original) and re.match(
+            r"^(?:send|(?:start )?(?:(?:voice|audio|video) )?call)\b", hit["name"], re.I
+        ):
+            return missed("Use the WhatsApp draft or call command and confirm it separately.")
+        if re.search(r"\bYouTube\b", original.get("title", ""), re.I) and re.fullmatch(
+            r"(?:post|comment|submit)(?: comment)?", hit["name"], re.I
+        ):
+            return missed("Use the YouTube comment command and confirm it separately.")
         if hit is not None:
             px = denormalize_x(hit["norm_x"], screen_w)
             py = denormalize_y(hit["norm_y"], screen_h)
             runtime.last_agent_cursor = (px, py)
-            await asyncio.to_thread(skydive_win32.click_mouse, px, py, mouse_btn, mouse_clicks, 0.0)
-            await _async_abortable_sleep(runtime, 0.18)
-            post_frame = await asyncio.to_thread(capture_desktop_frame, 1920, 1080, False)
-            changed = post_frame.sha256 != pre_frame.sha256
-            if not changed and mouse_btn == "left":
-                # Retry click once carefully before concluding no visual change (first click may just have focused window)
+            fg = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
+            if runtime.abort_flag.is_set() or fg != original:
+                return missed("The window changed. No click was made.")
+            if (mouse_btn == "left" and hit.get("control_type") == "hyperlink"
+                    and str(fg.get("process_name", "")).lower() in _BROWSER_PROC_NAMES):
+                if re.search(r"\bYouTube\b", fg.get("title", ""), re.I):
+                    confirmed = await _play_visible_youtube_video(runtime, "", hit["name"], screen_w, screen_h)
+                else:
+                    confirmed = None
+                if not confirmed and not runtime.abort_flag.is_set() and skydive_win32.get_foreground_window_info() == fg:
+                    confirmed = await _open_result_link(runtime, hit["name"], "", screen_w, screen_h)
+                if not confirmed:
+                    return {"used_model": used_model, "step_count": 0, "final_summary": "Link could not be confirmed."}
+            else:
                 await asyncio.to_thread(skydive_win32.click_mouse, px, py, mouse_btn, mouse_clicks, 0.0)
-                await _async_abortable_sleep(runtime, 0.18)
-                post_frame = await asyncio.to_thread(capture_desktop_frame, 1920, 1080, False)
-                changed = post_frame.sha256 != pre_frame.sha256
             step_ms = int((time.perf_counter() - t0) * 1000)
             step_action = "right_click" if mouse_btn == "right" else ("double_click" if mouse_clicks == 2 else "click")
             await _record_step(
@@ -2552,7 +2751,7 @@ async def _try_fast_path_v2(
                     "matched": hit["name"],
                     "source": hit["source"],
                     "score": hit["score"],
-                    "verified_change": changed,
+                    "input_dispatched": True,
                 },
                 f"Screen-First {step_action} '{hit['name']}'",
                 step_ms,
@@ -2561,33 +2760,18 @@ async def _try_fast_path_v2(
                 actual_x=px,
                 actual_y=py,
             )
-            if not changed:
-                return {
-                    "used_model": f"screen-first-{hit['source']}",
-                    "step_count": 1,
-                    "final_summary": (
-                        f"Clicked '{hit['name']}' ({step_action}) at ({px}, {py}), but the screen did not visibly change — "
-                        "check if the window or dialog responded."
-                    ),
-                }
-            return {
-                "used_model": f"screen-first-{hit['source']}",
-                "step_count": 1,
-                "final_summary": f"Executed {step_action} on '{hit['name']}' (verified screen update cleanly).",
-            }
-        return None
+            return {"used_model": f"screen-first-{hit['source']}", "step_count": 1,
+                    "final_summary": f"Requested {step_action} on '{hit['name']}'. App response not verified."}
 
+    if kind == "opensky_local" and parsed["opensky"]["action"] == "scroll":
+        kind = "os_skill"
+        parsed["os_skill"] = {"skill": "scroll", "args": {"direction": parsed["opensky"]["direction"], "magnitude": 90}}
     if kind == "opensky_local":
         cmd = parsed["opensky"]
         act_name = str(cmd["action"])
         t0 = time.perf_counter()
 
         def _exec_opensky_local_sync() -> dict[str, Any]:
-            if act_name == "scroll":
-                direction = str(cmd.get("direction") or "down")
-                mag = int(cmd.get("magnitude") or 540)
-                skydive_win32.scroll_mouse(None, None, direction, magnitude=mag, smooth=True, duration=0.16, abort_flag=runtime.abort_flag)
-                return {"action": "scroll", "direction": direction, "magnitude": mag}
             if act_name == "hotkey":
                 keys = list(cmd.get("keys") or [])
                 skydive_win32.send_hotkey(keys)
@@ -2609,35 +2793,30 @@ async def _try_fast_path_v2(
 
     async def _focus_or_launch_whatsapp(wa_target: dict[str, Any]) -> int | None:
         fg_now = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
-        if "whatsapp" in str(fg_now.get("title") or "").lower() or "whatsapp" in str(fg_now.get("process_name") or "").lower():
-            return int(fg_now.get("hwnd") or 0)
-        wins = await asyncio.to_thread(list_open_windows_sync, 12)
-        wa_hwnd_found = 0
-        for w in wins:
-            t_low = str(w.get("title") or "").lower()
-            p_low = str(w.get("process") or "").lower()
-            if ("whatsapp" in t_low or "whatsapp" in p_low) and "veritas" not in t_low:
-                wa_hwnd_found = int(w.get("hwnd") or 0)
-                break
-        if wa_hwnd_found:
-            await asyncio.to_thread(skydive_win32.window_show_command, "focus", wa_hwnd_found)
-            await _async_abortable_sleep(runtime, 0.10)
-        else:
+        if _is_whatsapp(fg_now):
+            return fg_now.get("hwnd")
+        wins = await asyncio.to_thread(list_open_windows_sync, 36)
+        matches = [w for w in wins if _is_whatsapp(w)]
+        if len(matches) == 1:
+            await asyncio.to_thread(skydive_win32.window_show_command, "focus", matches[0]["hwnd"])
+        elif not matches:
+            if not wa_target.get("launch"):
+                requested = wa_target.get("name", "whatsapp beta")
+                alternative = "whatsapp beta" if requested.lower() == "whatsapp" else "whatsapp"
+                wa_target = (await asyncio.to_thread(resolve_app_or_folder_target, requested)
+                             or await asyncio.to_thread(resolve_app_or_folder_target, alternative))
+            if not wa_target or not wa_target.get("launch"):
+                return None
             await asyncio.to_thread(skydive_win32.launch_target, wa_target["launch"])
-            for _ in range(18):
-                if await _async_abortable_sleep(runtime, 0.08):
-                    break
-                fg_poll = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
-                if "whatsapp" in str(fg_poll.get("title") or "").lower() or "whatsapp" in str(fg_poll.get("process_name") or "").lower():
-                    wa_hwnd_found = int(fg_poll.get("hwnd") or 0)
-                    break
-        fg_final = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
-        if runtime.abort_flag.is_set() or (
-            "whatsapp" not in str(fg_final.get("title") or "").lower()
-            and "whatsapp" not in str(fg_final.get("process_name") or "").lower()
-        ):
+        else:
             return None
-        return int(fg_final.get("hwnd") or wa_hwnd_found or 0)
+        for _ in range(32):
+            if await _async_abortable_sleep(runtime, .06):
+                break
+            fg = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
+            if _is_whatsapp(fg):
+                return fg.get("hwnd")
+        return None
 
     async def _click_uia_item(item: dict[str, Any]) -> tuple[int, int]:
         px = denormalize_x(int(item["norm_x"]), screen_w)
@@ -2656,13 +2835,12 @@ async def _try_fast_path_v2(
                 visible=True,
                 ttl_ms=8000,
             )
-        if await _focus_or_launch_whatsapp(target) is None:
-            return None
-        uia_mic = await asyncio.to_thread(capture_uia_controls_sync, 72, 0.7)
+        hwnd = await _focus_or_launch_whatsapp(target)
+        uia_mic = await asyncio.to_thread(capture_whatsapp_controls_fast_sync, hwnd, "mic") if hwnd else []
         mic_btn, send_btn = _find_whatsapp_mic_button(uia_mic)
-        if mic_btn is not None:
+        if (mic_btn and not send_btn and not runtime.abort_flag.is_set()
+                and skydive_win32.get_foreground_window_info().get("hwnd") == hwnd):
             px, py = await _click_uia_item(mic_btn)
-            await _async_abortable_sleep(runtime, 0.08)
             total_ms = int((time.perf_counter() - t0) * 1000)
             await _record_step(
                 1,
@@ -2674,7 +2852,7 @@ async def _try_fast_path_v2(
             return {
                 "used_model": "opensky-win32-fast",
                 "step_count": 1,
-                "final_summary": f"Turned on '{mic_btn['name']}' in {target['name']} cleanly.",
+                "final_summary": f"Clicked '{mic_btn['name']}' in {target['name']}. Recording not verified.",
             }
         if send_btn is not None:
             total_ms = int((time.perf_counter() - t0) * 1000)
@@ -2683,394 +2861,312 @@ async def _try_fast_path_v2(
             )
             await _record_step(1, "whatsapp_mic_blocked", {"app": target["name"], "reason": "draft_text_present"}, msg_warn, total_ms)
             return {"used_model": "opensky-win32-fast", "step_count": 1, "final_summary": msg_warn}
-        if _has_whatsapp_uia_surface(uia_mic):
-            total_ms = int((time.perf_counter() - t0) * 1000)
-            msg_no_chat = f"{target['name']} has no active chat open — open a chat first to activate the Voice message mic."
-            await _record_step(1, "whatsapp_mic_blocked", {"app": target["name"], "reason": "no_active_chat"}, msg_no_chat, total_ms)
-            return {"used_model": "opensky-win32-fast", "step_count": 1, "final_summary": msg_no_chat}
-        return None
+        return {"used_model": "screen-first", "step_count": 0,
+                "final_summary": "Could not verify one WhatsApp voice message button. No click was made."}
 
-    if kind == "whatsapp_confirm":
-        action = str(parsed.get("action") or "send")
-        draft = get_pending_whatsapp_draft()
+    if kind == "social_unclear":
+        return {"used_model": "screen-first", "step_count": 0, "final_summary": parsed["reason"]}
+
+    async def perform_social_action():
         t0 = time.perf_counter()
+        previous_notice = ""
+        def stopped(reason):
+            return {"used_model": "screen-first", "step_count": 0, "final_summary": previous_notice + reason}
 
-        if draft is None and action == "send":
-            wa_fallback_win = await asyncio.to_thread(skydive_os_skills._find_matching_window, "whatsapp", exclude_veritas=True)
-            if wa_fallback_win and wa_fallback_win.get("hwnd"):
-                await asyncio.to_thread(skydive_win32.window_show_command, "focus", int(wa_fallback_win["hwnd"]))
-                await _async_abortable_sleep(runtime, 0.06)
-                uia_live = await asyncio.to_thread(capture_uia_controls_sync, 56, 0.45)
-                _, live_send_btn = _find_whatsapp_mic_button(uia_live)
-                live_comp = _find_whatsapp_compose_edit(uia_live)
-                live_rec = _whatsapp_active_recipient(uia_live) or "active chat"
-                if live_send_btn is not None:
-                    pre_live = await asyncio.to_thread(capture_desktop_frame, 640, 360, False)
-                    await _click_uia_item(live_send_btn)
-                    await _async_abortable_sleep(runtime, 0.20)
-                    post_live = await asyncio.to_thread(capture_desktop_frame, 640, 360, False)
-                    uia_after_live = await asyncio.to_thread(capture_uia_controls_sync, 40, 0.35)
-                    _, still_send = _find_whatsapp_mic_button(uia_after_live)
-                    verified_sent = (still_send is None) or (post_live.sha256 != pre_live.sha256)
-                    total_ms = int((time.perf_counter() - t0) * 1000)
-                    summary_txt = (
-                        f"Confirmed and clicked Send in WhatsApp Beta for {live_rec}."
-                        if verified_sent
-                        else f"Clicked Send in WhatsApp Beta for {live_rec}, but no visual change occurred (check if a popup or empty field blocked delivery)."
+        draft = None
+        editing = parsed.get("editing")
+        if kind == "whatsapp_confirm":
+            draft = _claim_pending_action(parsed["id"])
+            if not draft:
+                return stopped("No matching pending action. Nothing submitted.")
+        elif not editing and kind != "whatsapp_close_media" and (previous := get_pending_whatsapp_draft()):
+            if (kind != "whatsapp_send" or not parsed.get("contact") or not parsed.get("message")
+                    or previous["action"] != "message"
+                    or actions.same_name(previous["recipient"], parsed["contact"])):
+                return stopped("Confirm or cancel the previous action first.")
+            # Retire the old approval before changing chats. Never clear or send its text.
+            if (runtime.pending_action_id not in (None, previous["id"])
+                    or not _claim_pending_action(previous["id"])):
+                return stopped("The pending action changed. Please repeat your request.")
+            previous_notice = f"Left the draft for {previous['recipient']} unsent. "
+        data = draft or parsed
+        action = draft["action"] if draft else parsed.get("call", "comment" if kind == "youtube_comment" else "message")
+        youtube = action == "comment"
+        call = action in ("voice", "video")
+        message = data.get("message", "")
+        contact = data.get("contact", "")
+        target = data.get("target") or {}
+        cancel = draft and parsed["action"] == "cancel"
+        if cancel and call:
+            return {"used_model": "screen-first", "step_count": 0, "ok": True,
+                    "final_summary": "Cancelled. No call was placed."}
+        if draft:
+            hwnd = draft["hwnd"]
+            if skydive_win32.get_foreground_window_info().get("hwnd") != hwnd:
+                await asyncio.to_thread(skydive_win32.window_show_command, "focus", hwnd)
+                await _async_abortable_sleep(runtime, .05)
+        if youtube:
+            fg = skydive_win32.get_foreground_window_info()
+            if draft and fg.get("hwnd") != hwnd:
+                return stopped("Could not return to the video window. Nothing submitted.")
+            if not parsed.get("active_only") and _is_veritas_browser_window(fg["title"], fg["process_name"]):
+                tabs = await asyncio.to_thread(capture_uia_controls_sync, 160, .65)
+                title = re.escape(draft["recipient"]) if draft else r".+"
+                tab = actions.unique(tabs, title + r" - YouTube(?:[, ].*)?", ("tab", "tabitem"))
+                if tab and not runtime.abort_flag.is_set() and skydive_win32.get_foreground_window_info() == fg:
+                    await _click_uia_item(tab)
+                    await _async_abortable_sleep(runtime, .12)
+            hwnd = fg.get("hwnd")
+        elif not draft:
+            hwnd = await _focus_or_launch_whatsapp(target)
+        if not hwnd:
+            return stopped("Could not focus the app. Open it and try again.")
+
+        def on_target():
+            now = skydive_win32.get_foreground_window_info()
+            app_ok = now.get("process_name", "").lower() in _BROWSER_PROC_NAMES if youtube else _is_whatsapp(now)
+            return app_ok and now.get("hwnd") == hwnd and not runtime.abort_flag.is_set()
+
+        viewer_clicked = False
+
+        async def observe(check, seconds=1.5, stage="basic"):
+            nonlocal viewer_clicked
+            deadline = time.monotonic() + seconds
+            while on_target() and time.monotonic() < deadline:
+                if youtube:
+                    rows = await asyncio.to_thread(capture_uia_controls_sync, 160, .75, action_fields=True)
+                else:
+                    rows = await asyncio.to_thread(
+                        capture_whatsapp_controls_fast_sync, hwnd, stage, contact, action,
+                        timeout_sec=deadline - time.monotonic()
                     )
-                    await _record_step(1, "whatsapp_confirm_send", {"recipient": live_rec, "verified_sent": verified_sent}, summary_txt, total_ms)
-                    return {"used_model": "opensky-win32-fast", "step_count": 1, "final_summary": summary_txt}
-                if live_comp is not None:
-                    summary_empty = f"No drafted message or Send button active in WhatsApp Beta ({live_rec}) — dictate or type a message first."
-                    await _record_step(1, "whatsapp_confirm_empty", {"recipient": live_rec}, summary_empty, int((time.perf_counter() - t0) * 1000))
-                    return {"used_model": "opensky-win32-fast", "step_count": 1, "final_summary": summary_empty}
+                    if actions.possible_viewer(rows):
+                        if not viewer_clicked:
+                            if not await close_media_viewer(rows):
+                                return []
+                            viewer_clicked = True
+                            deadline = time.monotonic() + seconds
+                        if await _async_abortable_sleep(runtime, .06):
+                            break
+                        continue
+                if on_target() and check(rows):
+                    return rows
+                if time.monotonic() >= deadline or await _async_abortable_sleep(runtime, .055):
+                    break
+            return []
 
-        if draft is None:
-            await _record_step(
-                1,
-                "whatsapp_confirm_empty",
-                {"action": action},
-                "No pending WhatsApp draft to confirm or cancel.",
-                int((time.perf_counter() - t0) * 1000),
-            )
-            return {
-                "used_model": "opensky-win32-fast",
-                "step_count": 1,
-                "final_summary": "No pending WhatsApp draft is waiting right now.",
-            }
+        async def type_checked(text, replace):
+            if not on_target() or "\n" in text or "\r" in text:
+                return False
+            result = await asyncio.to_thread(skydive_win32.send_unicode_text, text, press_enter=False,
+                                              clear_before=replace, abort_flag=runtime.abort_flag, expected_hwnd=hwnd)
+            return result.get("typed") and on_target()
 
-        target = draft["target"] or resolve_app_or_folder_target("whatsapp beta") or resolve_app_or_folder_target("whatsapp") or {"name": "WhatsApp Beta", "launch": ""}
-        recipient = draft["recipient"] or draft["contact"]
-        allow_self = _is_self_contact_query(draft["contact"])
-        draft_hwnd = int(draft.get("hwnd") or 0)
-        if draft_hwnd:
-            await asyncio.to_thread(skydive_win32.window_show_command, "focus", draft_hwnd)
-            await _async_abortable_sleep(runtime, 0.04)
+        async def recorded(name, summary):
+            summary = previous_notice + summary
+            await _record_step(1, name, {"recipient": recipient, "action": action}, summary,
+                               int((time.perf_counter()-t0)*1000))
+            return {"used_model": "screen-first", "step_count": 1, "final_summary": summary}
+
+        async def close_media_viewer(controls):
+            if not on_target() or youtube:
+                return False
+            button = actions.viewer_close(controls)
+            if not button and any(c.get("in_document") for c in controls):
+                # A plain X must be accompanied by viewer tools in the same document.
+                details = await asyncio.to_thread(capture_whatsapp_controls_fast_sync, hwnd, "viewer")
+                button = actions.viewer_close(details)
+            if not button or not on_target():
+                return False
+            await _click_uia_item(button)
+            return True
+
+        if kind == "whatsapp_close_media":
+            recipient = ""
+            action = "close_media"
+            controls = await asyncio.to_thread(capture_whatsapp_controls_fast_sync, hwnd, "viewer")
+            viewer_clicked = await close_media_viewer(controls)
+            if not viewer_clicked:
+                return stopped("No WhatsApp media viewer was safely closed.")
+            if not await observe(lambda rows: actions.compose(rows) or actions.search_edit(rows)):
+                return stopped("Clicked Close but could not verify the WhatsApp chat view.")
+            return await recorded("whatsapp_close_media", "Closed the WhatsApp media viewer.")
+
+        video = ""
+        if draft:
+            video = draft["video"]
+            recipient = draft["recipient"]
+        elif youtube:
+            items = await observe(actions.video_id)
+            video = actions.video_id(items)
+            if not video:
+                return stopped("Open a YouTube video. I could not verify the active video address.")
+            recipient = skydive_win32.get_foreground_window_info()["title"].split(" - YouTube")[0]
         else:
-            if await _focus_or_launch_whatsapp(target) is None:
-                return None
+            items = await observe(lambda rows: actions.in_contact_picker(rows) or actions.recipient(rows)
+                                  or (contact and actions.unique(rows, r"New chat")))
+            if contact and (actions.in_contact_picker(items) or not actions.same_name(actions.recipient(items), contact)):
+                new_chat = actions.unique(items, r"New chat")
+                if not on_target():
+                    return stopped("WhatsApp lost focus. Nothing typed.")
+                if actions.in_contact_picker(items):
+                    opened = items
+                elif new_chat:
+                    await _click_uia_item(new_chat)
+                    opened = await observe(
+                        lambda rows: actions.unique(rows, r"Back") and actions.search_edit(rows),
+                        3.5, stage="new_chat"
+                    )
+                else:
+                    return stopped("Could not verify WhatsApp's New chat button.")
+                search = actions.search_edit(opened)
+                if not search or not on_target():
+                    return stopped("New chat search did not open. No message was typed.")
+                if not search.get("focused"):
+                    await _click_uia_item(search)
+                    focused_search = await observe(lambda r: (actions.search_edit(r) or {}).get("focused"),
+                                                   stage="search")
+                    if not focused_search:
+                        return stopped("Could not verify the WhatsApp search focus. Nothing typed.")
+                    search = actions.search_edit(focused_search)
+                if not await type_checked(contact, bool(search.get("value"))):
+                    return stopped("New chat search lost focus. No message was typed.")
+                prior = None
 
-        if action == "cancel":
-            uia_cancel = await asyncio.to_thread(capture_uia_controls_sync, 48, 0.35)
-            comp = _find_whatsapp_compose_edit(uia_cancel)
-            if comp is not None and not comp.get("focused"):
-                await _click_uia_item(comp)
-                await _async_abortable_sleep(runtime, 0.04)
-            await asyncio.to_thread(skydive_win32.send_hotkey, ["ctrl", "a"])
-            await asyncio.to_thread(skydive_win32.press_key, "backspace")
-            clear_pending_whatsapp_draft()
-            total_ms = int((time.perf_counter() - t0) * 1000)
-            await _record_step(
-                1,
-                "whatsapp_draft_cancelled",
-                {"recipient": recipient, "message": draft["message"]},
-                f"Cancelled and cleared draft for {recipient}",
-                total_ms,
-            )
-            return {
-                "used_model": "opensky-win32-fast",
-                "step_count": 1,
-                "final_summary": f"Cancelled and cleared draft '{draft['message']}' for {recipient}. Nothing was sent.",
-            }
+                def stable(rows):
+                    nonlocal prior
+                    search_box = actions.verified_search(rows, search, contact)
+                    row = actions.contact_row(rows, contact, search_box) if search_box else None
+                    matched = row and prior and abs(row["norm_y"] - prior["norm_y"]) <= 4
+                    prior = row
+                    return matched
 
-        uia_confirm = await asyncio.to_thread(capture_uia_controls_sync, 56, 0.4)
-        rec_now = _whatsapp_active_recipient(uia_confirm)
-        if rec_now and not _whatsapp_name_matches(rec_now, recipient, allow_self=allow_self):
-            total_ms = int((time.perf_counter() - t0) * 1000)
-            refuse_msg = (
-                f"Aborted confirm before sending: WhatsApp Beta switched to '{rec_now}' instead of '{recipient}'."
-            )
-            await _record_step(
-                1,
-                "blocked_wrong_recipient",
-                {"expected": recipient, "active_recipient": rec_now, "status": "blocked_wrong_recipient"},
-                refuse_msg,
-                total_ms,
-            )
-            return {"used_model": "opensky-win32-fast", "step_count": 1, "final_summary": refuse_msg}
+                rows = await observe(stable, 2, stage="new_row")
+                row = prior if rows else None
+                if not row or not on_target():
+                    return stopped(f"No unique WhatsApp contact matched '{contact}'. Try the full saved name.")
+                await _click_uia_item(row)
+                items = await observe(lambda rows: actions.same_name(actions.recipient(rows), contact), 2, stage="recipient")
+            recipient = actions.recipient(items)
+            if not recipient or (contact and not actions.same_name(recipient, contact)):
+                return stopped("WhatsApp recipient not verified. Nothing sent or called.")
+            if not message and not call:
+                return await recorded("whatsapp_open_chat", f"Opened the WhatsApp chat with {recipient}.")
 
-        pre_send_frame = await asyncio.to_thread(capture_desktop_frame, 640, 360, False)
-        _, send_btn = _find_whatsapp_mic_button(uia_confirm)
-        if send_btn is not None:
-            await _click_uia_item(send_btn)
+        def same_target(rows):
+            return actions.video_id(rows) == video if youtube else actions.recipient(rows) == recipient
+
+        def editor_for(rows):
+            return actions.compose(rows, youtube) if same_target(rows) else None
+
+        if call:
+            def call_button(rows):
+                return actions.unique(rows, "(?:Voice|Audio) call" if action == "voice" else "Video call")
+            rows = await observe(lambda rows: same_target(rows) and call_button(rows), stage="call")
+            if not rows or not on_target():
+                return stopped("Could not verify that contact and call button. No call was placed.")
+            if draft:
+                await _click_uia_item(call_button(rows))
+                return await recorded("whatsapp_call", f"Pressed {action} call for {recipient}. Connection not verified.")
+            summary = f"WhatsApp {action} call to {recipient}. Say 'confirm' to call or 'cancel'."
         else:
-            comp = _find_whatsapp_compose_edit(uia_confirm)
-            if comp is not None:
-                if not comp.get("focused"):
-                    await _click_uia_item(comp)
-                    await _async_abortable_sleep(runtime, 0.05)
-                await asyncio.to_thread(skydive_win32.press_key, "enter")
+            if youtube and not draft:
+                for attempt in range(5):
+                    if not same_target(items) or not on_target():
+                        return stopped("Video changed. No comment was posted.")
+                    if actions.compose(items, True):
+                        break
+                    placeholder = actions.unique(items, r"Add a (?:public )?comment(?:…|\.\.\.)?")
+                    if placeholder:
+                        await _click_uia_item(placeholder)
+                        break
+                    if attempt == 4:
+                        return stopped("Could not find an editable comment box. Check if comments are enabled.")
+                    rect = skydive_win32.get_foreground_window_info()["rect"]
+                    x = int(rect["left"] + (rect["right"]-rect["left"])*.4)
+                    y = int(rect["top"] + (rect["bottom"]-rect["top"])*.78)
+                    await asyncio.to_thread(skydive_win32.scroll_mouse, x, y, "down", 450, False,
+                                            abort_flag=runtime.abort_flag)
+                    await _async_abortable_sleep(runtime, .18)
+                    items = await observe(same_target, .5)
+            def editor_ready(rows):
+                editor = editor_for(rows)
+                if not editor or not draft or cancel or editor.get("value") != message:
+                    return editor
+                return actions.submit_button(rows, editor, youtube)
+
+            if not draft and not youtube and editor_ready(items):
+                rows = items
             else:
-                await asyncio.to_thread(skydive_win32.press_key, "enter")
+                rows = await observe(editor_ready, stage="submit" if draft and not cancel else "editor")
+            editor = editor_for(rows)
+            if not editor or not on_target():
+                return stopped("Could not verify the destination and text box. Nothing submitted.")
+            if draft and not cancel:
+                if editor.get("value") != message:
+                    return stopped("The draft changed or could not be read. Nothing submitted.")
+                button = actions.submit_button(rows, editor, youtube)
+                if not button or not on_target():
+                    return stopped("Could not verify the submit button. Nothing submitted.")
+                await _click_uia_item(button)
+                cleared = await observe(lambda r: (editor_for(r) or {}).get("value") == "", .5, stage="editor")
+                verb = "Comment" if youtube else "Send"
+                result = "The editor cleared." if cleared else "The editor did not visibly clear."
+                return await recorded("youtube_post" if youtube else "whatsapp_confirm_send",
+                                      f"Pressed {verb} for {recipient}. {result} Delivery not verified.")
+            if not editor.get("focused"):
+                await _click_uia_item(editor)
+                rows = await observe(lambda r: (editor_for(r) or {}).get("focused"), stage="editor")
+                editor = editor_for(rows)
+            before = draft or editing
+            if not editor or editor.get("value") != (before["message"] if before else ""):
+                return stopped("The editor contains other text or is unreadable. I left it untouched.")
+            if editing and not _claim_pending_action(editing["id"]):
+                return stopped("The draft has expired or changed.")
+            expected = "" if cancel else message
+            if not await type_checked(expected, bool(before)):
+                return stopped("Input interrupted. Nothing submitted.")
+            if not await observe(lambda r: (editor_for(r) or {}).get("value") == expected, stage="editor"):
+                return stopped("Could not verify the editor contents. Nothing submitted.")
+            if cancel:
+                return await recorded("cancel_draft", "Draft cleared. Nothing submitted.")
+            summary = (f"Drafted public YouTube comment on {recipient}" if youtube else f"Drafted WhatsApp message for {recipient}")
+            summary += f" — {message}. Say 'confirm' to submit or 'cancel'."
+        set_pending_whatsapp_draft({"contact": contact, "recipient": recipient, "message": message,
+                                    "target": target, "hwnd": hwnd, "action": action, "video": video})
+        return await recorded("pending_" + action, summary)
 
-        await _async_abortable_sleep(runtime, 0.20)
-        post_send_frame = await asyncio.to_thread(capture_desktop_frame, 640, 360, False)
-        uia_after = await asyncio.to_thread(capture_uia_controls_sync, 48, 0.35)
-        _, send_btn_after = _find_whatsapp_mic_button(uia_after)
-        verified_sent = (send_btn_after is None) or (post_send_frame.sha256 != pre_send_frame.sha256)
-        if not verified_sent and send_btn_after is not None:
-            await _click_uia_item(send_btn_after)
-            await _async_abortable_sleep(runtime, 0.20)
-            post_send_frame2 = await asyncio.to_thread(capture_desktop_frame, 640, 360, False)
-            uia_after2 = await asyncio.to_thread(capture_uia_controls_sync, 48, 0.35)
-            _, send_btn_after2 = _find_whatsapp_mic_button(uia_after2)
-            verified_sent = (send_btn_after2 is None) or (post_send_frame2.sha256 != pre_send_frame.sha256)
-
-        total_ms = int((time.perf_counter() - t0) * 1000)
-        if not verified_sent:
-            warn_msg = (
-                f"Tried sending '{draft['message']}' to {rec_now or recipient}, "
-                "but WhatsApp Beta did not confirm delivery (no active compose/send change detected — check for popups)."
-            )
-            await _record_step(
-                1,
-                "whatsapp_send_unverified",
-                {"recipient": rec_now or recipient, "message": draft["message"], "verified_sent": False},
-                warn_msg,
-                total_ms,
-            )
-            return {
-                "used_model": "opensky-win32-fast",
-                "step_count": 1,
-                "awaiting_confirm": True,
-                "draft": get_pending_whatsapp_draft(),
-                "final_summary": warn_msg,
-            }
-
-        clear_pending_whatsapp_draft()
-        await _record_step(
-            1,
-            "whatsapp_confirm_send",
-            {"recipient": rec_now or recipient, "message": draft["message"], "verified_sent": True},
-            f"Confirmed and sent '{draft['message']}' to {rec_now or recipient}",
-            total_ms,
-        )
-        return {
-            "used_model": "opensky-win32-fast",
-            "step_count": 1,
-            "final_summary": f"Confirmed and sent '{draft['message']}' to {rec_now or recipient} cleanly.",
-        }
-
-    if kind == "whatsapp_type_active":
-        target = parsed["target"]
-        message = str(parsed["message"]).strip()
-        t0 = time.perf_counter()
-        wa_hwnd = await _focus_or_launch_whatsapp(target)
-        if wa_hwnd is None:
-            return None
-        uia_type = await asyncio.to_thread(capture_uia_controls_sync, 72, 0.65)
-        comp = _find_whatsapp_compose_edit(uia_type)
-        if comp is None:
-            total_ms = int((time.perf_counter() - t0) * 1000)
-            warn_msg = (
-                f"{target['name']} has no active 'Type a message' input box right now "
-                "(a warning popup may need dismissing or no chat is selected)."
-            )
-            await _record_step(1, "whatsapp_type_blocked", {"app": target["name"], "message": message}, warn_msg, total_ms)
-            return {"used_model": "opensky-win32-fast", "step_count": 1, "final_summary": warn_msg}
-        if not comp.get("focused"):
-            await _click_uia_item(comp)
-            await _async_abortable_sleep(runtime, 0.06)
-        typed_res = await asyncio.to_thread(
-            skydive_win32.send_unicode_text,
-            message,
-            press_enter=False,
-            clear_before=True,
-        )
-        await _async_abortable_sleep(runtime, 0.06)
-        rec_name = _whatsapp_active_recipient(uia_type) or "active chat"
-        set_pending_whatsapp_draft(
-            {
-                "contact": rec_name,
-                "recipient": rec_name,
-                "message": message,
-                "target": target,
-                "hwnd": wa_hwnd,
-            }
-        )
-        total_ms = int((time.perf_counter() - t0) * 1000)
-        await _record_step(
-            1,
-            "whatsapp_draft",
-            {"contact": rec_name, "message": message, "awaiting_confirm": True, **typed_res},
-            f"Drafted '{message}' for {rec_name} in {target['name']} (awaiting confirmation)",
-            total_ms,
-        )
-        return {
-            "used_model": "opensky-win32-fast",
-            "step_count": 1,
-            "awaiting_confirm": True,
-            "draft": get_pending_whatsapp_draft(),
-            "final_summary": (
-                f"Drafted '{message}' for {rec_name} in {target['name']} (NOT sent yet). "
-                "Say 'confirm' to send immediately, or cancel/edit."
-            ),
-        }
-
-    if kind == "whatsapp_send":
-        target = parsed["target"]
-        contact = _normalize_whatsapp_contact(str(parsed["contact"])) or str(parsed["contact"]).strip()
-        message = str(parsed["message"]).strip()
-        allow_self = _is_self_contact_query(contact)
-        t0 = time.perf_counter()
-        if show_overlay:
-            overlay_controller.show_status(
-                f"VERITAS SKYDIVE · {('Drafting for' if message else 'Opening')} {contact} in {target['name']} · ESC x2 ABORT",
-                color="#14b8a6",
-                visible=True,
-                ttl_ms=10000,
-            )
-
-        # 1. Focus open WhatsApp window or launch WhatsApp Beta cleanly
-        wa_hwnd = await _focus_or_launch_whatsapp(target)
-        if wa_hwnd is None:
-            return None
-
-        # 2. UIA-verified chat lookup & selection (prevents typing into wrong/self chat!)
-        uia1 = await asyncio.to_thread(capture_uia_controls_sync, 48, 0.28)
-        active_now = _whatsapp_active_recipient(uia1)
-        already_in_chat = bool(active_now and _whatsapp_name_matches(active_now, contact, allow_self=allow_self))
-
-        if not already_in_chat:
-            direct_row = _match_whatsapp_uia_row(uia1, contact)
-            if direct_row is not None:
-                await _click_uia_item(direct_row)
-                await _async_abortable_sleep(runtime, 0.12)
-            else:
-                search_box = _find_whatsapp_search_edit(uia1)
-                if search_box is not None:
-                    await _click_uia_item(search_box)
-                    await _async_abortable_sleep(runtime, 0.06)
-                else:
-                    await asyncio.to_thread(skydive_win32.send_hotkey, ["ctrl", "f"])
-                    await _async_abortable_sleep(runtime, 0.04)
-
-                await asyncio.to_thread(skydive_win32.send_unicode_text, contact, press_enter=False, clear_before=True)
-                await _async_abortable_sleep(runtime, 0.18)
-
-                if runtime.abort_flag.is_set():
-                    return None
-
-                uia2 = await asyncio.to_thread(capture_uia_controls_sync, 48, 0.28)
-                hit_row = _match_whatsapp_uia_row(uia2, contact)
-                if hit_row is not None:
-                    await _click_uia_item(hit_row)
-                    await _async_abortable_sleep(runtime, 0.12)
-                else:
-                    # Do not press Enter blindly: a wrong suggestion can select the wrong chat.
-                    # Verification below will ask the user to confirm the exact recipient.
-                    pass
-
-        if runtime.abort_flag.is_set():
-            return None
-
-        # 3. Verify active chat header/compose recipient before returning or typing
-        uia3 = await asyncio.to_thread(capture_uia_controls_sync, 48, 0.28)
-        verified_rec = _whatsapp_active_recipient(uia3)
-        if verified_rec and not _whatsapp_name_matches(verified_rec, contact, allow_self=allow_self):
-            retry_row = _match_whatsapp_uia_row(uia3, contact)
-            if retry_row is not None:
-                await _click_uia_item(retry_row)
-                await _async_abortable_sleep(runtime, 0.12)
-                uia3 = await asyncio.to_thread(capture_uia_controls_sync, 48, 0.28)
-                verified_rec = _whatsapp_active_recipient(uia3)
-
-        if not message:
-            total_ms = int((time.perf_counter() - t0) * 1000)
-            if verified_rec and not _whatsapp_name_matches(verified_rec, contact, allow_self=allow_self):
-                warn_summary = (
-                    f"Opened {target['name']} and searched '{contact}', but active chat remained '{verified_rec}' — please verify the contact name."
-                )
-                await _record_step(
-                    1,
-                    "whatsapp_open_chat_unconfirmed",
-                    {"contact": contact, "active_recipient": verified_rec, "app": target["name"]},
-                    warn_summary,
-                    total_ms,
-                )
-                return {"used_model": "opensky-win32-fast", "step_count": 1, "final_summary": warn_summary}
-
-            await _record_step(
-                1,
-                "whatsapp_open_chat",
-                {"contact": contact, "active_recipient": verified_rec, "app": target["name"]},
-                f"Open {target['name']} and switch to chat with {contact}",
-                total_ms,
-            )
-            return {
-                "used_model": "opensky-win32-fast",
-                "step_count": 1,
-                "final_summary": f"Opened {target['name']} and switched to {verified_rec or contact} cleanly.",
-            }
-
-        if verified_rec and not _whatsapp_name_matches(verified_rec, contact, allow_self=allow_self):
-            total_ms = int((time.perf_counter() - t0) * 1000)
-            refuse_msg = (
-                f"Aborted before sending: WhatsApp Beta is currently open on '{verified_rec}' instead of '{contact}'."
-            )
-            await _record_step(
-                1,
-                "blocked_wrong_recipient",
-                {"contact": contact, "active_recipient": verified_rec, "message": message, "status": "blocked_wrong_recipient"},
-                refuse_msg,
-                total_ms,
-            )
-            return {
-                "used_model": "opensky-win32-fast",
-                "step_count": 1,
-                "final_summary": refuse_msg,
-            }
-
-        compose_box = _find_whatsapp_compose_edit(uia3)
-        if compose_box is not None and not compose_box.get("focused"):
-            await _click_uia_item(compose_box)
-            await _async_abortable_sleep(runtime, 0.06)
-
-        typed_res = await asyncio.to_thread(
-            skydive_win32.send_unicode_text,
-            message,
-            press_enter=False,
-            clear_before=True,
-        )
-        await _async_abortable_sleep(runtime, 0.06)
-        recipient_name = verified_rec or contact
-        set_pending_whatsapp_draft(
-            {
-                "contact": contact,
-                "recipient": recipient_name,
-                "message": message,
-                "target": target,
-                "hwnd": wa_hwnd,
-            }
-        )
-        total_ms = int((time.perf_counter() - t0) * 1000)
-        await _record_step(
-            1,
-            "whatsapp_draft",
-            {"contact": recipient_name, "message": message, "awaiting_confirm": True, **typed_res},
-            f"Drafted '{message}' for {recipient_name} in {target['name']} (awaiting confirmation)",
-            total_ms,
-        )
-        return {
-            "used_model": "opensky-win32-fast",
-            "step_count": 1,
-            "awaiting_confirm": True,
-            "draft": get_pending_whatsapp_draft(),
-            "final_summary": (
-                f"Drafted '{message}' for {recipient_name} in {target['name']} (NOT sent yet). "
-                "Say 'confirm' to send immediately, or say cancel/edit."
-            ),
-        }
+    if kind in ("whatsapp_send", "whatsapp_type_active", "whatsapp_call", "youtube_comment", "whatsapp_confirm", "whatsapp_close_media"):
+        # A second request must not move focus while the first one is checking
+        # the composer or submitting. Confirmations retain their launch-time ID.
+        async with _social_action_lock:
+            if runtime.abort_flag.is_set():
+                return {"used_model": "screen-first", "step_count": 0, "final_summary": "Action stopped."}
+            return await perform_social_action()
 
     if kind == "os_skill":
         os_skill = parsed["os_skill"]
         t0 = time.perf_counter()
         cap_w, cap_h = (1920, 1080) if os_skill.get("skill") == "screenshot" else (960, 960)
-        res = await asyncio.to_thread(
-            skydive_os_skills.execute_os_skill_sync,
-            os_skill,
-            capture_png_fn=lambda: capture_desktop_frame(cap_w, cap_h, True).png_bytes,
-        )
+        if os_skill["skill"] in ("scroll", "scroll_top", "scroll_bottom", "page_down", "page_up"):
+            active = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
+            if _is_veritas_browser_window(active.get("title", ""), active.get("process_name", "").lower()):
+                if not await _focus_search_page(runtime, active, screen_w, screen_h):
+                    return {"used_model": used_model, "step_count": 0,
+                            "final_summary": "Focus the page to scroll. No unique result tab was found."}
+                if await _async_abortable_sleep(runtime, 0.09):
+                    return None
+        history = os_skill["skill"] in ("go_back", "go_forward")
+        fg = await asyncio.to_thread(skydive_win32.get_foreground_window_info) if history else {}
+        if str(fg.get("process_name", "")).lower() in _BROWSER_PROC_NAMES:
+            res = await asyncio.to_thread(_browser_history, os_skill["skill"][3:], fg, screen_w, screen_h, runtime)
+        else:
+            res = await asyncio.to_thread(
+                skydive_os_skills.execute_os_skill_sync,
+                os_skill,
+                abort_flag=runtime.abort_flag,
+                capture_png_fn=lambda: capture_desktop_frame(cap_w, cap_h, True).png_bytes,
+            )
         step_ms = int((time.perf_counter() - t0) * 1000)
         await _record_step(
             1,
@@ -3082,6 +3178,7 @@ async def _try_fast_path_v2(
         return {
             "used_model": used_model,
             "step_count": 1,
+            "ok": res.get("ok", True),
             "final_summary": str(res.get("summary") or "Executed Windows OS command."),
         }
 
@@ -3531,7 +3628,7 @@ def _generate_computer_use_step_sync(
     step_history: list[str] | None = None,
     abort_flag: threading.Event | None = None,
 ) -> tuple[Any, str]:
-    """Call Gemini ComputerUse with disabled AFC, then fail over via UIA+RapidOCR (Groq/OpenAI -> Ollama)."""
+    """Interpret unresolved commands locally, then try configured cloud providers."""
     from google import genai
     from google.genai import types
 
@@ -3542,7 +3639,34 @@ def _generate_computer_use_step_sync(
     last_exc: Exception | None = None
     cached_grounded_prompt: str | None = None
 
-    # Fast-First Groq UIA+OCR planner (~0.7-1.1s vs ~7-17s Gemini Computer Use) for non-slider structured UI turns
+    # Deterministic routes run before this function. For interpreted desktop
+    # steps, use an installed local model before any configured cloud provider.
+    ollama_info = probe_local_ollama() if goal.strip() else {"available": False}
+    if ollama_info["available"] and goal.strip():
+        try:
+            sw, sh = get_primary_screen_size()
+            grounded = skydive_grounding.collect_grounded_screen_elements(
+                sw, sh, image_bytes=latest_png_bytes, include_ocr_on_sparse=True,
+            )
+            cached_grounded_prompt = str(grounded.get("prompt_text") or "")
+            if latest_png_bytes and ollama_info["vision_models"]:
+                model = ollama_info["vision_models"][0]
+                return _generate_ollama_vision_step_sync(
+                    model, ollama_info["base_url"], latest_png_bytes, goal, mode,
+                    step_history or [], grounded_prompt=cached_grounded_prompt,
+                )
+            if ollama_info["chat_models"]:
+                model = next((m for m in ollama_info["chat_models"] if "qwen2.5" in m.lower()),
+                             ollama_info["chat_models"][0])
+                return _generate_ollama_uia_step_sync(
+                    model, ollama_info["base_url"], cached_grounded_prompt, goal,
+                    mode, step_history or [],
+                )
+        except Exception as local_exc:
+            last_exc = local_exc
+            logger.warning("Local Ollama planner unavailable; trying configured providers: %s", type(local_exc).__name__)
+
+    # Configured providers remain available when the local model is absent or fails.
     if (
         speed_tier == "fast"
         and goal.strip()
@@ -3678,34 +3802,7 @@ def _generate_computer_use_step_sync(
         except Exception as oai_exc:
             logger.warning("Groq/OpenAI UIA failover failed cleanly: %s", str(oai_exc)[:160])
 
-    # Tier 3 Offline Failover: Local Ollama Vision OR Local Ollama Text+UIA (qwen2.5:1.5b)
-    ollama_info = probe_local_ollama()
-    if ollama_info["available"]:
-        if latest_png_bytes and ollama_info["vision_models"]:
-            vmodel = ollama_info["vision_models"][0]
-            logger.info("Falling back to local Ollama vision model %s", vmodel)
-            return _generate_ollama_vision_step_sync(
-                vmodel,
-                ollama_info["base_url"],
-                latest_png_bytes,
-                goal,
-                mode,
-                step_history or [],
-                grounded_prompt=grounded_prompt,
-            )
-        if ollama_info["chat_models"]:
-            cmodel = next((m for m in ollama_info["chat_models"] if "qwen2.5" in m.lower()), ollama_info["chat_models"][0])
-            logger.info("Falling back to offline local Ollama UIA+OCR planner %s", cmodel)
-            return _generate_ollama_uia_step_sync(
-                cmodel,
-                ollama_info["base_url"],
-                grounded_prompt,
-                goal,
-                mode,
-                step_history or [],
-            )
-
-    raise RuntimeError(f"All Gemini Computer Use models unavailable: {last_exc}")
+    raise RuntimeError("No planner could interpret this command. Try a specific app or visible control.") from last_exc
 
 
 def _sanitize_contents_for_gemini(contents: list[Any]) -> list[Any]:
@@ -4074,8 +4171,6 @@ async def run_skydive_session_loop(
     auto_minimize_browser: bool = True,
 ) -> None:
     """Async background orchestrator running the Windows Skydive Computer Use loop."""
-    from google.genai import types
-
     ensure_global_escape_listener()
     runtime.loop = asyncio.get_running_loop()
 
@@ -4110,7 +4205,9 @@ async def run_skydive_session_loop(
             require_safety_confirmations=require_safety_confirmations,
             show_overlay=show_overlay,
         )
+        blocked = False
         if fast_res is not None:
+            blocked = not fast_res.get("ok", fast_res.get("step_count") != 0)
             used_model = str(fast_res.get("used_model") or "win32-fast-path")
             step_index = int(fast_res.get("step_count") or 0)
             final_summary = str(fast_res.get("final_summary") or "Completed via Skydive v2.5 fast-path.")
@@ -4139,6 +4236,8 @@ async def run_skydive_session_loop(
             if os_prompt_block:
                 init_text = f"{init_text}\n\n{os_prompt_block}"
 
+            from google.genai import types
+
             contents: list[Any] = [
                 types.Content(
                     role="user",
@@ -4157,6 +4256,7 @@ async def run_skydive_session_loop(
                 runtime.emit("observing", {"turn": turn + 1, "model_tier": speed_tier})
 
                 trimmed_contents = _trim_old_screenshots(contents, keep_latest=2)
+                observed_window = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
                 model_res = await _await_model_step_or_abort(
                     runtime,
                     trimmed_contents,
@@ -4384,7 +4484,13 @@ async def run_skydive_session_loop(
                             screen_w,
                             screen_h,
                             runtime,
+                            goal,
+                            observed_window,
                         )
+                        if exec_res.get("blocked"):
+                            final_summary = exec_res["reason"]
+                            blocked = aborted_mid_turn = True
+                            break
                         if ex_x is not None:
                             px_x = ex_x
                         if ex_y is not None:
@@ -4536,7 +4642,9 @@ async def run_skydive_session_loop(
                 db_sess.status = "aborted"
                 db_sess.final_summary = runtime.abort_reason or "Aborted by user."
             else:
-                db_sess.status = "completed"
+                db_sess.status = "error" if blocked else "completed"
+                if blocked:
+                    db_sess.error_message = final_summary
                 db_sess.final_summary = final_summary
             db_sess.model_used = used_model
             db_sess.ended_at = _utcnow()
@@ -4559,8 +4667,9 @@ async def run_skydive_session_loop(
             )
 
         runtime.emit(
-            "completed" if not runtime.abort_flag.is_set() else "aborted",
+            payload_out["status"],
             {
+                **({"error": final_summary} if payload_out["status"] == "error" else {}),
                 "session": payload_out,
                 "receipt": cert,
             },
@@ -4630,6 +4739,7 @@ def launch_skydive_session(
     db.refresh(sess)
 
     rt = ActiveSessionRuntime(sess.id, user.id if user else None, mode=mode)
+    rt.pending_action_id = (get_pending_whatsapp_draft() or {}).get("id", "")
     with _runtimes_lock:
         _active_runtimes[sess.id] = rt
 

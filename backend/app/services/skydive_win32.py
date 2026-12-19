@@ -598,13 +598,17 @@ def click_mouse(
     for i in range(n_clicks):
         with _input_state_lock:
             _held_mouse_buttons.add(btn)
-        _send_inputs([_make_mouse_input(down_flag | abs_flag, dx, dy)])
         try:
+            if _send_inputs([_make_mouse_input(down_flag | abs_flag, dx, dy)]) != 1:
+                raise RuntimeError("Windows rejected mouse down.")
             time.sleep(0.004)
         finally:
-            _send_inputs([_make_mouse_input(up_flag | abs_flag, dx, dy)])
-            with _input_state_lock:
-                _held_mouse_buttons.discard(btn)
+            try:
+                if _send_inputs([_make_mouse_input(up_flag | abs_flag, dx, dy)]) != 1:
+                    raise RuntimeError("Windows rejected mouse up.")
+            finally:
+                with _input_state_lock:
+                    _held_mouse_buttons.discard(btn)
         if i + 1 < n_clicks:
             time.sleep(0.042)
     return get_cursor_pos()
@@ -698,8 +702,10 @@ def scroll_mouse(
     smooth: bool = True,
     duration: float = 0.20,
     abort_flag: threading.Event | None = None,
+    *,
+    combine_notches: bool = False,
 ) -> tuple[int, int]:
-    """Scroll smoothly via interpolated SendInput high-precision wheel ticks without stalling cursor."""
+    """Send whole wheel notches with optional pacing."""
     ensure_thread_dpi()
     if x is not None and y is not None:
         move_mouse_smooth(int(x), int(y), duration=0.02, steps=2, abort_flag=abort_flag)
@@ -707,33 +713,21 @@ def scroll_mouse(
     dir_low = str(direction or "down").strip().lower()
     flag = MOUSEEVENTF_HWHEEL if dir_low in ("left", "right") else MOUSEEVENTF_WHEEL
     sign = 1 if dir_low in ("up", "right") else -1
-    total_abs = max(WHEEL_DELTA, round(abs(int(magnitude)) / 90.0) * WHEEL_DELTA)
-
-    if not smooth or total_abs <= 60:
-        _send_inputs([_make_mouse_input(flag, mouse_data=sign * total_abs)])
-        return get_cursor_pos()
-
-    # Ease-out 60fps micro-wheel steps for buttery smooth Chrome/Edge/Explorer scrolling
-    n_ticks = 16
-    tick_delay = max(0.06, float(duration)) / n_ticks
-    prev_progress = 0.0
-    sent_total = 0
-    for i in range(1, n_ticks + 1):
-        if abort_flag is not None and abort_flag.is_set():
+    # Some controls discard partial notches. Send the first notch immediately.
+    count = max(1, min(48, round(abs(int(magnitude)) / 90)))
+    delta = sign * WHEEL_DELTA
+    if combine_notches and not smooth:
+        # Chromium can drop wheel events issued within the same rendering frame.
+        delta *= count
+        count = 1
+    delay = min(0.045, max(0.0, duration) / count) if smooth else 0
+    for i in range(count):
+        if abort_flag and abort_flag.is_set():
             break
-        t = i / n_ticks
-        ease = 1.0 - (1.0 - t) ** 2
-        target_cum = round(total_abs * ease)
-        step_delta = max(0, target_cum - sent_total)
-        if i == n_ticks and sent_total < total_abs:
-            step_delta = total_abs - sent_total
-        if step_delta > 0:
-            _send_inputs([_make_mouse_input(flag, mouse_data=sign * step_delta)])
-            sent_total += step_delta
-        prev_progress = ease
-        if i < n_ticks:
-            time.sleep(tick_delay)
-    _ = prev_progress
+        if _send_inputs([_make_mouse_input(flag, mouse_data=delta)]) != 1:
+            raise RuntimeError("Windows did not accept the wheel input.")
+        if delay and i + 1 < count:
+            time.sleep(delay)
     return get_cursor_pos()
 
 
@@ -1041,18 +1035,29 @@ def send_unicode_text(
     clear_before: bool = False,
     *,
     abort_flag: threading.Event | None = None,
+    expected_hwnd: int | None = None,
 ) -> dict[str, Any]:
     """OpenSky-hardened zero-typo typing: modifier unstick + verified paste + HWND-locked VK_PACKET."""
     ensure_thread_dpi()
     _release_stuck_modifiers_before_typing()
     normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
-    expected_hwnd = int(_user32.GetForegroundWindow() or 0) if (_user32 is not None and not os.environ.get("PYTEST_CURRENT_TEST")) else 0
+    if expected_hwnd is None:
+        expected_hwnd = int(_user32.GetForegroundWindow() or 0) if (_user32 is not None and not os.environ.get("PYTEST_CURRENT_TEST")) else 0
 
+    def interrupted():
+        return (abort_flag and abort_flag.is_set()) or (expected_hwnd and _user32.GetForegroundWindow() != expected_hwnd)
+
+    if interrupted():
+        return {"typed": False, "warning": "Input interrupted before typing"}
     if clear_before:
         send_hotkey(["ctrl", "a"])
         time.sleep(0.035)
+        if interrupted():
+            return {"typed": False, "warning": "Input interrupted before clearing"}
         press_key("backspace")
         time.sleep(0.035)
+        if interrupted():
+            return {"typed": False, "warning": "Input interrupted after clearing"}
 
     method = "unicode_sendinput"
     focus_warning = ""
@@ -1086,7 +1091,12 @@ def send_unicode_text(
 
     if press_enter and not focus_warning:
         time.sleep(0.025)
-        press_key("enter")
+        if abort_flag is not None and abort_flag.is_set():
+            focus_warning = "Aborted before submission"
+        elif expected_hwnd and _user32.GetForegroundWindow() != expected_hwnd:
+            focus_warning = "Focus changed before submission"
+        else:
+            press_key("enter")
 
     out: dict[str, Any] = {
         "typed": not bool(focus_warning),
@@ -1108,7 +1118,8 @@ def launch_target(command_or_path: str, args: str = "") -> dict[str, Any]:
     if not target:
         raise ValueError("Empty launch target")
 
-    expanded = os.path.expandvars(os.path.expanduser(target))
+    # Encoded URL segments must never be interpreted as %ENVIRONMENT_VARIABLES%.
+    expanded = target if target.lower().startswith(("https://", "http://")) else os.path.expandvars(os.path.expanduser(target))
     low = expanded.lower()
 
     # Special Windows AppUserModelID or shell: targets via explorer.exe

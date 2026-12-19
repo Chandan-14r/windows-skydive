@@ -17,7 +17,7 @@ from typing import Any, Callable
 import urllib.error
 import urllib.request
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from app.config import settings
 from app.services import skydive_perception, skydive_win32
@@ -145,7 +145,7 @@ def _is_veritas_ui_window(title: str, proc: str) -> bool:
     """True only for the live VERITAS browser workspace window (never screenshots or IDEs)."""
     t_low = str(title or "").lower()
     p_low = str(proc or "").lower()
-    if "127.0.0.1:5173" in t_low or "localhost:5173" in t_low:
+    if t_low.startswith("windows skydive ") or "127.0.0.1:5173" in t_low or "localhost:5173" in t_low:
         return True
     if p_low in _BROWSER_PROC_SET and ("veritas" in t_low or "truth command center" in t_low):
         return True
@@ -252,11 +252,11 @@ def _pick_non_veritas_foreground_or_browser() -> dict[str, Any] | None:
     """Return foreground window unless it is VERITAS UI, in which case prefer the top background non-VERITAS window."""
     fg = skydive_win32.get_foreground_window_info()
     fg_title = str(fg.get("title") or "").lower()
-    if fg.get("hwnd") and "veritas" not in fg_title and "127.0.0.1:5173" not in fg_title:
+    if fg.get("hwnd") and not _is_veritas_ui_window(fg_title, fg.get("process_name", "")):
         return fg
     for w in skydive_perception.list_open_windows_sync(limit=12):
         t_low = str(w.get("title") or "").lower()
-        if "veritas" in t_low or "127.0.0.1:5173" in t_low or "localhost:5173" in t_low:
+        if _is_veritas_ui_window(t_low, w.get("process", "")):
             continue
         if w.get("minimized"):
             continue
@@ -371,23 +371,30 @@ def _parse_rules_os_skill(raw_goal: str) -> dict[str, Any] | None:
     if re.match(r"^page\s*up$", low):
         return {"skill": "page_up", "args": {}}
 
-    m_scroll = re.match(
-        r"^(?:smoothly\s+|slowly\s+)?scroll(?:\s+(?:the\s+)?(?:page|screen|window|tab))?\s+(?P<dir>up|down|left|right)(?P<extra>.*)$",
-        low,
-    )
-    if m_scroll:
-        direction = m_scroll.group("dir")
-        extra = m_scroll.group("extra") or ""
-        mag = 420
-        dur = 0.22
-        if re.search(r"\b(a\s+lot|far|more|fast|deep)\b", extra):
-            mag = 780
-        elif re.search(r"\b(slightly|little|bit|slowly|gently)\b", extra):
-            mag = 220
-            dur = 0.26
-        return {"skill": "scroll", "args": {"direction": direction, "magnitude": mag, "duration": dur}}
+    scroll = re.fullmatch(
+        r"(?:(quickly|slowly|smoothly|fast) )?scroll(?: (?:the )?(?:page|screen|window|tab))?"
+        r"(?: (a little|a bit|slightly))? (up|down|left|right)(?: (.*))?", low)
+    if scroll:
+        prefix, small, direction, extra = scroll.groups()
+        extra = extra or ""
+        if re.search(r"\b(?:until|then|and|click|type|send|open|find|to)\b", extra):
+            return None
+        ticks = re.fullmatch(r"(\d{1,4})(?: *(notches?|steps?|times?|pixels?|px|lines?))?", extra)
+        amount = 360
+        if ticks:
+            n = int(ticks[1])
+            if n == 0:
+                return None
+            amount = n if (ticks[2] or "px").startswith("p") else n * 90
+        elif small or re.search(r"\b(slightly|little|bit|gently)\b", extra):
+            amount = 90
+        elif re.search(r"\b(lot|far|more|fast|deep)\b", extra):
+            amount = 720
+        slow = prefix in ("slowly", "smoothly") or "slowly" in extra
+        return {"skill": "scroll", "args": {"direction": direction, "magnitude": amount,
+                                             "duration": 0.18 if slow else 0}}
     if low == "scroll":
-        return {"skill": "scroll", "args": {"direction": "down", "magnitude": 420, "duration": 0.22}}
+        return {"skill": "scroll", "args": {"direction": "down", "magnitude": 360, "duration": 0}}
 
     # --- 4. Browser / Tab Scale & Zoom ("resize the tab scale") ---
     m_zoom_pct = re.match(
@@ -652,10 +659,6 @@ _ALLOWED_OLLAMA_SKILLS = frozenset(
         "fullscreen",
         "snap_left",
         "snap_right",
-        "split_screen",
-        "resize_window",
-        "close_tab",
-        "close_window",
         "new_tab",
         "reopen_tab",
         "next_tab",
@@ -673,28 +676,15 @@ _ALLOWED_OLLAMA_SKILLS = frozenset(
         "page_up",
         "page_down",
         "screenshot",
-        "screenshot_and_paste",
         "screenshot_and_open",
         "snip_screen",
-        "delete_selection",
         "ctrl_end",
-        "set_reminder",
-        "lock_pc",
-        "sleep_pc",
-        "shutdown_pc",
-        "restart_pc",
-        "cancel_shutdown",
         "volume_up",
         "volume_down",
         "mute",
         "play_pause",
         "copy",
-        "paste",
-        "undo",
-        "redo",
         "select_all",
-        "save",
-        "switch_window",
     }
 )
 
@@ -720,7 +710,7 @@ def _route_via_ollama_offline(raw_goal: str) -> dict[str, Any] | None:
             "Map the Windows desktop user command into strict JSON: "
             '{"skill":"<allowed_or_none>","args":{...}}.\n'
             'Examples: "make tab scale smaller" -> {"skill":"zoom_out","args":{"steps":2}}, '
-            '"shut off my laptop" -> {"skill":"shutdown_pc","args":{"delay_sec":15}}, '
+            '"shut off my laptop" -> {"skill":"none","args":{}}, '
             '"take pic of screen" -> {"skill":"screenshot","args":{}}, '
             '"open calculator and compute 9*9" -> {"skill":"none","args":{}}.\n'
             f"Command: {cleaned}"
@@ -749,6 +739,15 @@ def _route_via_ollama_offline(raw_goal: str) -> dict[str, Any] | None:
         if skill not in _ALLOWED_OLLAMA_SKILLS:
             return None
         args = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
+        # The model may interpret a gesture on the current window. Named targets,
+        # typed content and state-changing commands belong to the explicit rules.
+        if set(args) - {"steps", "percent", "direction", "magnitude"}:
+            return None
+        if skill == "scroll" and args.get("direction") not in ("up", "down", "left", "right"):
+            return None
+        for key, limit in (("steps", 20), ("percent", 500), ("magnitude", 3000)):
+            if key in args and (type(args[key]) is not int or not 0 < args[key] <= limit):
+                return None
         return {"skill": skill, "args": args, "routed_by": f"ollama/{model}"}
     except Exception:
         return None
@@ -765,11 +764,39 @@ def parse_os_skill_intent(raw_goal: str, *, allow_ollama_router: bool = True) ->
     return None
 
 
+def _scroll_sample(rect: dict) -> Image.Image | None:
+    """Small in-memory content sample. Never save or upload these pixels."""
+    left, top = rect.get("left", 0), rect.get("top", 0)
+    width, height = rect.get("right", 0) - left, rect.get("bottom", 0) - top
+    if width < 100 or height < 180:
+        return None
+    try:
+        import mss
+        with mss.MSS() as capture:
+            shot = capture.grab({"left": left + 12, "top": top + min(145, height // 3),
+                                 "width": width - 24, "height": height - min(145, height // 3) - 40})
+            image = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            return image.resize((144, 90), Image.Resampling.BOX).convert("L")
+    except Exception:
+        return None
+
+
+def _content_changed(before: Image.Image | None, rect: dict) -> bool | None:
+    if before is None:
+        return None
+    after = _scroll_sample(rect)
+    if after is None:
+        return None
+    difference = ImageChops.difference(before, after).histogram()
+    return sum(difference[9:]) > 45
+
+
 def execute_os_skill_sync(
     intent: dict[str, Any],
     *,
     capture_png_fn: Callable[[], bytes] | None = None,
     screenshots_dir: Path | None = None,
+    abort_flag: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Execute one local OS skill synchronously via Win32 SendInput / ShowWindow / OS APIs."""
     skill = str(intent.get("skill") or "").strip().lower()
@@ -777,10 +804,53 @@ def execute_os_skill_sync(
 
     if skill == "scroll":
         direction = str(args.get("direction") or "down").lower()
-        magnitude = int(args.get("magnitude") or 420)
-        duration = float(args.get("duration") or 0.22)
-        skydive_win32.scroll_mouse(None, None, direction, magnitude=magnitude, smooth=True, duration=duration)
-        return {"ok": True, "action": "scroll", "summary": f"Scrolled {direction} smoothly.", "meta": args}
+        magnitude = int(args.get("magnitude") or 360)
+        duration = float(args.get("duration") or 0)
+        fg = skydive_win32.get_foreground_window_info()
+        if _is_veritas_ui_window(fg.get("title", ""), fg.get("process_name", "")):
+            return {"ok": False, "summary": "Focus the page you want to scroll. Skydive is in front."}
+        rect = fg.get("rect") or {}
+        cursor = skydive_win32.get_cursor_pos()
+        x, y = cursor
+        left, top = rect.get("left", 0), rect.get("top", 0)
+        width, height = rect.get("right", 0)-left, rect.get("bottom", 0)-top
+        if not fg.get("hwnd") or width <= 0 or height <= 0:
+            return {"ok": False, "summary": "Focus a visible window to scroll."}
+        center = left + width // 2, top + height // 2
+        inside = left+8 < x < left+width-8 and top+min(145, height//3) < y < top+height-35
+        browser = fg.get("process_name", "").lower() in _BROWSER_PROC_SET
+        # Use the chat pane instead of the contacts sidebar in WhatsApp.
+        if fg.get("process_name", "").lower().startswith("whatsapp") and not inside:
+            center = left + width * 2 // 3, center[1]
+        targets = [(None, None)] if inside else [center]
+        if browser and inside and abs(x - center[0]) > width * .2 and direction in ("up", "down"):
+            targets.append(center)
+        before = _scroll_sample(rect)
+        for attempt, target in enumerate(targets):
+            current = skydive_win32.get_foreground_window_info()
+            if (not current.get("hwnd") or current["hwnd"] != fg["hwnd"] or current.get("rect") != rect
+                    or current.get("title") != fg.get("title") or (abort_flag and abort_flag.is_set())
+                    or (inside and skydive_win32.get_cursor_pos() != cursor)):
+                return {"ok": False, "summary": "Scroll stopped because the target changed."}
+            skydive_win32.scroll_mouse(*target, direction, magnitude=magnitude, smooth=duration>0,
+                                        duration=duration, abort_flag=abort_flag,
+                                        combine_notches=browser and magnitude <= 720)
+            changed = None
+            if before is not None:
+                for delay in (.065, .095):
+                    time.sleep(delay)
+                    if skydive_win32.get_foreground_window_info().get("hwnd") != fg["hwnd"]:
+                        return {"ok": False, "summary": "Window changed during scrolling."}
+                    changed = _content_changed(before, rect)
+                    if changed is not False:
+                        break
+            if changed is not False:
+                summary = (f"Sent scroll {direction}. Visible content changed." if changed else
+                           f"Sent scroll {direction}. Movement could not be checked.")
+                return {"ok": True, "action": "scroll", "summary": summary,
+                        "meta": {**args, "content_changed": changed, "retried": bool(attempt)}}
+        return {"ok": False, "action": "scroll", "summary": f"No visible movement after scrolling {direction}. "
+                "The pane may be at its limit.", "meta": {**args, "content_changed": False}}
 
     if skill == "scroll_top":
         skydive_win32.send_hotkey(["ctrl", "home"])
