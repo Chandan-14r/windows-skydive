@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest a new App Pack, voice command, or improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature idea
+      description: What should Windows Skydive do?
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Example voice or text command
+      placeholder: e.g. "Open OBS and start recording"

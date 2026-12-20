@@ -12,9 +12,9 @@ from starlette.responses import Response
 SITE = "https://windows-skydive.vercel.app"
 BASE = "/api/skydive"
 router = APIRouter(prefix=BASE)
-READ = re.compile(r"/(?:status|whatsapp-draft|catalog|app-packs|sessions(?:/[\w-]+(?:/events)?)?)")
-WRITE = re.compile(r"/(?:pair|disconnect|sessions|sessions/[\w-]+/(?:confirm|verify-receipt)|abort|whatsapp-draft/confirm)")
-LOCAL = re.compile(r"http://(?:127\.0\.0\.1|localhost)(?::\d+)?")
+READ = re.compile(r"/(?:pair-ping|status|whatsapp-draft|catalog|app-packs|sessions(?:/[\w-]+(?:/events)?)?)")
+WRITE = re.compile(r"/(?:pair|disconnect|voice/intent|sessions|sessions/[\w-]+/(?:confirm|verify-receipt)|abort|whatsapp-draft/confirm)")
+LOCAL = re.compile(r"http://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?")
 HOST = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\]|testserver)(?::\d+)?")
 
 
@@ -68,9 +68,22 @@ async def issue_code(request: Request):
     return {"code": f"{request.scope['server'][1]}-{pairing.generate()}"}
 
 
+@router.get("/pair-ping")
+async def pair_ping():
+    """Public loopback reachability probe so Connected Mode detects offline vs blocked vs wrong code."""
+    return {"ok": True, "app": "windows-skydive", "version": "1.2.0"}
+
+
 @router.get("/pair-state")
 async def state():
-    return {"connected": time.monotonic() < pairing.expires}
+    with pairing.lock:
+        remaining = max(0, int(pairing.expires - time.monotonic())) if pairing.token else 0
+        code_remaining = max(0, int(pairing.until - time.monotonic())) if pairing.code else 0
+    return {
+        "connected": remaining > 0,
+        "expires_in_sec": remaining,
+        "code_expires_in_sec": code_remaining,
+    }
 
 
 @router.post("/pair")
@@ -110,7 +123,7 @@ class DesktopBoundary:
                 h["Cache-Control"] = "no-store"
                 if origin == SITE:
                     h["Access-Control-Allow-Origin"] = SITE
-                    h["Vary"] = "Origin"
+                    h["Vary"] = "Origin, Access-Control-Request-Private-Network"
             await send(message)
 
         if not valid_host or (not local and origin != SITE):
@@ -133,7 +146,7 @@ class DesktopBoundary:
                 "Access-Control-Allow-Private-Network": "true",
                 "Access-Control-Max-Age": "120",
             })(scope, receive, guarded_send)
-        if path != "/pair" and not pairing.valid(headers.get("authorization", "")):
+        if path not in ("/pair", "/pair-ping") and not pairing.valid(headers.get("authorization", "")):
             return await Response(status_code=401)(scope, receive, guarded_send)
         scope["paired"] = True
         await self.app(scope, receive, guarded_send)

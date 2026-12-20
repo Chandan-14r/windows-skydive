@@ -2,6 +2,11 @@ import type {
   CameraRpsCommitResponse,
   CameraRpsPreviewResponse,
   CameraRpsResolveResponse,
+  ComposeRequest,
+  ComposeResponse,
+  OverlayContextResponse,
+  OverlayHideResponse,
+  OverlayShowResponse,
   SkydiveAppPack,
   SkydiveCatalogResponse,
   SkydiveReceiptVerification,
@@ -9,6 +14,8 @@ import type {
   SkydiveSetupResponse,
   SkydiveStatusResponse,
   WhatsAppDraftItem,
+  WriteAnywhereRequest,
+  WriteAnywhereResponse,
 } from "./types";
 
 import { desktopFetch } from "../hosting";
@@ -42,6 +49,7 @@ export const api = {
     speed_tier?: "fast" | "precision" | "frontier";
     verify_against_vault?: boolean;
     require_safety_confirmations?: boolean;
+    confirm_whatsapp?: boolean;
     notify_whatsapp?: boolean;
     show_overlay?: boolean;
     auto_minimize_browser?: boolean;
@@ -78,6 +86,33 @@ export const api = {
     requestJson<{ cleared: boolean }>("/skydive/overlay/clear", {
       method: "POST",
     }),
+  getOverlayContext: (refresh = false) =>
+    requestJson<OverlayContextResponse>(`/skydive/overlay/context${refresh ? "?refresh=true" : ""}`),
+  showOverlay: (target_hwnd?: number) =>
+    requestJson<OverlayShowResponse>("/skydive/overlay/show", {
+      method: "POST",
+      body: JSON.stringify(target_hwnd ? { target_hwnd } : {}),
+    }),
+  hideOverlay: (restore_focus = true) =>
+    requestJson<OverlayHideResponse>("/skydive/overlay/hide", {
+      method: "POST",
+      body: JSON.stringify({ restore_focus }),
+    }),
+  resizeOverlay: (width: number, height: number) =>
+    requestJson<{ resized?: boolean; width?: number; height?: number }>("/skydive/overlay/resize", {
+      method: "POST",
+      body: JSON.stringify({ width, height }),
+    }),
+  composeText: (payload: ComposeRequest) =>
+    requestJson<ComposeResponse>("/skydive/compose", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  writeAnywhere: (payload: WriteAnywhereRequest) =>
+    requestJson<WriteAnywhereResponse>("/skydive/write", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   verifySkydiveReceipt: (sessionId: string) =>
     requestJson<SkydiveReceiptVerification>(`/skydive/sessions/${sessionId}/verify-receipt`, {
       method: "POST",
@@ -111,6 +146,11 @@ export const api = {
     gemini_api_key?: string;
     openai_api_key?: string;
     ollama_base_url?: string;
+    openai_base_url?: string;
+    openai_model?: string;
+    ollama_model?: string;
+    ai_provider?: string;
+    overlay_hotkey?: string;
   }) =>
     requestJson<SkydiveSetupResponse>("/skydive/setup/keys", {
       method: "POST",

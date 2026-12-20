@@ -56,6 +56,19 @@ export interface SkydiveSetupResponse {
   gemini_configured: boolean;
   groq_or_openai_configured: boolean;
   groq_detected: boolean;
+  ai_provider?: AiProviderChoice | string;
+  openai_base_url?: string;
+  openai_model?: string;
+  ollama_model?: string;
+  overlay_hotkey?: string;
+  openai_compat?: {
+    configured?: boolean;
+    available?: boolean;
+    base_url?: string;
+    model?: string;
+    models?: string[];
+    error?: string;
+  };
   keys: SkydiveSetupKeyInfo[];
   ollama?: {
     available: boolean;
@@ -95,6 +108,9 @@ export interface SkydiveStatusResponse {
   opensky_integrated?: boolean;
   win32_sendinput?: boolean;
   groq_configured?: boolean;
+  openai_compat_configured?: boolean;
+  ai_provider?: string;
+  overlay_hotkey?: string;
   indexed_apps_count?: number;
   packages: {
     mss: boolean;
@@ -225,4 +241,104 @@ export interface SkydiveReceiptVerification {
     computed_hash: string;
   }>;
   checked_at: string;
+}
+
+export type AiProviderChoice = "auto" | "ollama" | "openai_compat" | "gemini";
+export type ComposeMode = "compose" | "rewrite" | "answer" | "summarize";
+export type ComposeTone = "neutral" | "concise" | "professional" | "friendly";
+
+export interface OverlayTextField {
+  field_id: string;
+  name: string;
+  control_type: string;
+  norm_x: number;
+  norm_y: number;
+  editable?: boolean;
+  is_password?: boolean;
+  focused?: boolean;
+  source?: string;
+}
+
+export interface OverlayTargetContext {
+  hwnd: number;
+  title: string;
+  process_name: string;
+  has_caret: boolean;
+  is_whatsapp: boolean;
+  is_youtube: boolean;
+  text_fields: OverlayTextField[];
+  captured_at: string;
+}
+
+export interface OverlayContextResponse {
+  desktop_shell: "pywebview" | "browser";
+  hotkey: string;
+  hotkey_active: boolean;
+  hotkey_error: string;
+  visible: boolean;
+  target: OverlayTargetContext | null;
+}
+
+export interface OverlayShowResponse {
+  shown: boolean;
+  mode: "pywebview" | "inline";
+  context: OverlayContextResponse;
+}
+
+export interface OverlayHideResponse {
+  hidden?: boolean;
+  restored?: boolean;
+  target_hwnd?: number;
+}
+
+export interface ComposeRequest {
+  prompt: string;
+  instruction?: string;
+  mode?: ComposeMode;
+  tone?: ComposeTone;
+  target_hwnd?: number;
+  target_title?: string;
+  context_text?: string;
+  provider?: AiProviderChoice;
+  model?: string;
+}
+
+export interface ComposeResponse {
+  ok: boolean;
+  text: string;
+  provider: string;
+  model: string;
+  latency_ms: number;
+  error_code: string;
+  error: string;
+}
+
+export interface WriteAnywhereRequest {
+  text: string;
+  mode: "cursor" | "target_field";
+  target_hwnd?: number;
+  target_hint?: string;
+  field_id?: string;
+  norm_x?: number;
+  norm_y?: number;
+  clear_before?: boolean;
+  press_enter?: boolean;
+  hide_overlay_first?: boolean;
+  confirm_whatsapp?: boolean;
+  require_safety_confirmations?: boolean;
+}
+
+export interface WriteAnywhereResponse {
+  inserted: boolean;
+  safety_blocked?: boolean;
+  ambiguous?: boolean;
+  reason?: string;
+  error?: string;
+  method?: string;
+  target_hwnd?: number;
+  target_title?: string;
+  pending_draft?: WhatsAppDraftItem | null;
+  requires_confirmation?: boolean;
+  typed?: boolean;
+  warning?: string;
 }

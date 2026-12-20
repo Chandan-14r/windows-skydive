@@ -1,0 +1,43 @@
+name: Bug report
+description: Report a crash, wrong click, pairing issue, or automation bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options:
+        - Windows Desktop App (installer)
+        - Source (start.ps1)
+        - Web Mode (windows-skydive.vercel.app)
+        - Connected Mode (website paired to Windows app)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: e.g. 1.1.0
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the exact command you gave and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Run command "..."
+        3. Observe ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs (remove any API keys or personal messages!)
+      render: text

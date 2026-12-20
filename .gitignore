@@ -4,6 +4,9 @@ backend/.env
 backend/data/*.db
 backend/data/*.db-*
 backend/data/skydive_frames/
+backend/data/app_catalog_cache.json
+backend/data/alarms.json
+backend/data/*.tmp
 
 # Python / Virtualenvs
 backend/.venv/

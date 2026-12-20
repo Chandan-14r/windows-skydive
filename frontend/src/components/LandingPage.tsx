@@ -66,7 +66,7 @@ export function LandingPage() {
               Try web mode
             </a>
           </div>
-          <p className="mt-3 text-xs text-slate-500">Windows 10/11 · v1.1.0 · Opens in its own window</p>
+          <p className="mt-3 text-xs text-slate-500">Windows 10/11 · v1.2.0 · Opens in its own window</p>
         </div>
 
         <div className="relative rounded-[28px] border border-emerald-400/25 bg-[#0b1015]/90 p-5 shadow-[0_30px_90px_rgba(0,0,0,0.55)]">
@@ -132,10 +132,10 @@ export function LandingPage() {
       <section className="relative z-10 mx-auto max-w-6xl px-5 pb-20">
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {[
-            { icon: Bot, title: "Screen-first intelligence", text: "UIA + RapidOCR understands visible controls." },
-            { icon: ShieldCheck, title: "Draft-first safety", text: "WhatsApp messages wait for confirmation." },
-            { icon: Mic, title: "Live voice control", text: "Speak commands and steer the pilot." },
-            { icon: Sparkles, title: "Offline option", text: "Run with local Ollama without cloud keys." },
+            { icon: Bot, title: "Write anywhere silently", text: "Global Alt+Space overlay types into any focused or targeted Windows field." },
+            { icon: ShieldCheck, title: "OpenAI & open-source AI", text: "Connect OpenAI, Groq, OpenRouter, LM Studio, Ollama, or Gemini." },
+            { icon: Mic, title: "Voice + instant alarms", text: "Talk naturally or schedule persistent alarms, timers & OS actions." },
+            { icon: Sparkles, title: "Fast local-first engine", text: "Disk-cached catalog, rapidfuzz intents, UIA & cached RapidOCR." },
           ].map(({ icon: Icon, title, text }) => (
             <div key={title} className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-4">
               <Icon className="h-5 w-5 text-emerald-400" />

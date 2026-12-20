@@ -142,10 +142,16 @@ def _clean_command(text: str) -> str:
 
 
 def _is_veritas_ui_window(title: str, proc: str) -> bool:
-    """True only for the live VERITAS browser workspace window (never screenshots or IDEs)."""
-    t_low = str(title or "").lower()
-    p_low = str(proc or "").lower()
-    if t_low.startswith("windows skydive ") or "127.0.0.1:5173" in t_low or "localhost:5173" in t_low:
+    """True only for the live VERITAS / Windows Skydive UI or overlay window (never screenshots or IDEs)."""
+    t_low = str(title or "").strip().lower()
+    p_low = str(proc or "").strip().lower()
+    if (
+        t_low in ("windows skydive", "windows skydive overlay")
+        or t_low.startswith("windows skydive ")
+        or t_low.startswith("windows skydive overlay")
+        or "127.0.0.1:5173" in t_low
+        or "localhost:5173" in t_low
+    ):
         return True
     if p_low in _BROWSER_PROC_SET and ("veritas" in t_low or "truth command center" in t_low):
         return True
@@ -388,7 +394,7 @@ def _parse_rules_os_skill(raw_goal: str) -> dict[str, Any] | None:
             amount = n if (ticks[2] or "px").startswith("p") else n * 90
         elif small or re.search(r"\b(slightly|little|bit|gently)\b", extra):
             amount = 90
-        elif re.search(r"\b(lot|far|more|fast|deep)\b", extra):
+        elif re.search(r"\b(lot|far|more|fast|faster|quicker|quickly|deep|hard)\b", extra):
             amount = 720
         slow = prefix in ("slowly", "smoothly") or "slowly" in extra
         return {"skill": "scroll", "args": {"direction": direction, "magnitude": amount,
@@ -549,9 +555,10 @@ def _parse_rules_os_skill(raw_goal: str) -> dict[str, Any] | None:
     if m_close_win:
         tgt = (m_close_win.group("target") or "").strip()
         tgt = re.sub(r"\s+(?:now|please|right\s+now)$", "", tgt, flags=re.I).strip()
-        if tgt in ("this", "the", "that", "current", "active", "window", "app"):
-            tgt = ""
-        return {"skill": "close_window", "args": {"target": tgt}}
+        if tgt not in ("popup", "pop-up", "dialog", "dialogue", "modal", "banner", "alert", "overlay", "prompt"):
+            if tgt in ("this", "the", "that", "current", "active", "window", "app"):
+                tgt = ""
+            return {"skill": "close_window", "args": {"target": tgt}}
 
     if re.match(r"^(?:open\s+(?:a\s+)?)?new\s+tab$", low):
         return {"skill": "new_tab", "args": {}}
@@ -563,9 +570,9 @@ def _parse_rules_os_skill(raw_goal: str) -> dict[str, Any] | None:
         return {"skill": "prev_tab", "args": {}}
     if re.match(r"^(?:refresh|reload)(?:\s+(?:the\s+|this\s+)?(?:page|tab|screen))?$", low):
         return {"skill": "refresh", "args": {}}
-    if re.match(r"^(?:go\s+)?back(?:\s+page)?$", low):
+    if re.match(r"^(?:go\s+)?back(?:\s+(?:page|to\s+(?:the\s+)?(?:previous|last)\s+page))?$", low):
         return {"skill": "go_back", "args": {}}
-    if re.match(r"^(?:go\s+)?forward(?:\s+page)?$", low):
+    if re.match(r"^(?:go\s+)?forward(?:\s+(?:page|to\s+(?:the\s+)?next\s+page))?$", low):
         return {"skill": "go_forward", "args": {}}
 
     m_focus = re.match(r"^(?:focus|switch\s+to|bring\s+up)\s+(?:the\s+)?(?P<target>.+?)(?:\s+window)?$", low)

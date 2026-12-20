@@ -40,7 +40,34 @@ from app.config import BACKEND_DIR, settings
 from app.db.database import SessionLocal
 from app.db.models import SkydiveSession, SkydiveStep
 from app.services import skydive_actions as actions
-from app.services import skydive_app_packs, skydive_browser, skydive_grounding, skydive_opensky, skydive_os_skills, skydive_win32
+from app.services import (
+    skydive_alarms,
+    skydive_app_packs,
+    skydive_browser,
+    skydive_grounding,
+    skydive_opensky,
+    skydive_os_skills,
+    skydive_smart_intent,
+    skydive_win32,
+    skydive_writer,
+)
+
+try:
+    from app.services import skydive_providers as _skydive_providers_mod  # type: ignore
+except ImportError:
+    _skydive_providers_mod = None  # type: ignore
+
+
+def _get_providers_module():
+    global _skydive_providers_mod
+    if _skydive_providers_mod is None:
+        try:
+            from app.services import skydive_providers as mod  # type: ignore
+
+            _skydive_providers_mod = mod
+        except ImportError:
+            return None
+    return _skydive_providers_mod
 from app.services.skydive_perception import (
     build_desktop_context_prompt,
     capture_uia_controls_sync,
@@ -563,6 +590,8 @@ def _is_veritas_browser_window(title: str, proc_name: str) -> bool:
     if proc_name in _EXCLUDED_PROC_NAMES:
         return False
     upper = clean.upper()
+    if upper in ("WINDOWS SKYDIVE", "WINDOWS SKYDIVE OVERLAY") or upper.startswith("WINDOWS SKYDIVE OVERLAY"):
+        return True
     if re.match(r"WINDOWS SKYDIVE [\u2014-] OPEN-SOURCE WINDOWS DESKTOP AUTOPILOT", upper):
         return True
     if "VERITAS —" in clean or "VERITAS -" in clean or "TRUTH COMMAND CENTER" in upper:
@@ -633,9 +662,32 @@ def _restore_veritas_browser_windows(saved: list[tuple[int, bool]]) -> None:
             pass
 
 
-def probe_local_ollama() -> dict[str, Any]:
-    """Quick non-blocking check for local Ollama models (vision & chat)."""
+_ollama_cache_lock = threading.Lock()
+_ollama_cache: tuple[float, str, dict[str, Any]] | None = None
+_OLLAMA_CACHE_TTL_OFFLINE_SEC = 20.0
+_OLLAMA_CACHE_TTL_ONLINE_SEC = 30.0
+
+
+def invalidate_ollama_cache() -> None:
+    """Clear the cached Ollama probe result (e.g., after updating OLLAMA_BASE_URL)."""
+    global _ollama_cache
+    with _ollama_cache_lock:
+        _ollama_cache = None
+
+
+def probe_local_ollama(*, force_refresh: bool = False) -> dict[str, Any]:
+    """Quick cached check for local Ollama models (vision & chat)."""
+    global _ollama_cache
     base = (settings.ollama_base_url or "http://127.0.0.1:11434").rstrip("/")
+    now_mono = time.monotonic()
+    if not force_refresh:
+        with _ollama_cache_lock:
+            if _ollama_cache is not None:
+                cached_at, cached_base, cached_val = _ollama_cache
+                ttl = _OLLAMA_CACHE_TTL_ONLINE_SEC if cached_val.get("available") else _OLLAMA_CACHE_TTL_OFFLINE_SEC
+                if cached_base == base and (now_mono - cached_at) < ttl:
+                    return dict(cached_val)
+
     candidates: list[str] = []
     if "localhost" in base:
         candidates.append(base.replace("localhost", "127.0.0.1"))
@@ -647,7 +699,7 @@ def probe_local_ollama() -> dict[str, Any]:
         try:
             req = urllib.request.Request(f"{url_base}/api/tags", method="GET")
             local_host = (urllib.parse.urlsplit(url_base).hostname or "") in ("localhost", "127.0.0.1", "::1")
-            with urllib.request.urlopen(req, timeout=0.35 if local_host else 0.9) as resp:
+            with urllib.request.urlopen(req, timeout=0.25 if local_host else 0.7) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             raw_models = data.get("models") or []
             names: list[str] = []
@@ -679,23 +731,29 @@ def probe_local_ollama() -> dict[str, Any]:
                     vision_models.append(name)
                 else:
                     chat_models.append(name)
-            return {
+            result = {
                 "available": True,
                 "base_url": url_base,
                 "models": names,
                 "vision_models": vision_models,
                 "chat_models": chat_models,
             }
+            with _ollama_cache_lock:
+                _ollama_cache = (time.monotonic(), base, result)
+            return dict(result)
         except Exception:
             continue
 
-    return {
+    offline = {
         "available": False,
         "base_url": base,
         "models": [],
         "vision_models": [],
         "chat_models": [],
     }
+    with _ollama_cache_lock:
+        _ollama_cache = (time.monotonic(), base, offline)
+    return dict(offline)
 
 
 class ActiveSessionRuntime:
@@ -1212,7 +1270,7 @@ _FAST_CONVERSATIONAL_GLUE_RE = re.compile(
 _FAST_OPEN_AND_TYPE_RE = re.compile(
     r"^(?:open|launch|start|run|click(?:\s+on)?|focus|switch\s+to)\s+(?:the\s+|my\s+)?(?P<app>[^,;\n]+?)\s*"
     r"(?:,?\s*(?:and|then)\s+|\s*;\s*)"
-    r"(?:type|write|enter|input)(?:\s+(?:in(?:to)?|inside)\s+(?:it|the\s+(?:box|editor|window|notepad)|notepad))?\s*[:\-]?\s*(?P<body>.+)$",
+    r"(?P<verb>type|write|enter|input)(?:\s+(?:in(?:to)?|inside)\s+(?:it|the\s+(?:box|editor|window|notepad)|notepad))?\s*(?P<delim>[:\-]?)\s*(?P<body>.+)$",
     re.IGNORECASE | re.DOTALL,
 )
 _FAST_CALC_EXPR_RE = re.compile(
@@ -1227,7 +1285,7 @@ _FAST_OPEN_ONLY_RE = re.compile(
     re.IGNORECASE,
 )
 _FAST_DIRECT_TYPE_RE = re.compile(
-    r"^(?P<verb>type|write|input|enter|ask)(?:\s+(?:the\s+)?(?:text|question))?\s*[:\-]?\s*(?P<body>.+)$",
+    r"^(?P<verb>type|write|input|enter|ask)(?:\s+(?:the\s+)?(?:text|question))?\s*(?P<delim>[:\-]?)\s*(?P<body>.+)$",
     re.IGNORECASE | re.DOTALL,
 )
 _FAST_TRAIL_ENTER_RE = re.compile(
@@ -1235,7 +1293,8 @@ _FAST_TRAIL_ENTER_RE = re.compile(
     re.IGNORECASE,
 )
 _FAST_TRAIL_ACTIVE_BOX_RE = re.compile(
-    r"\s+(?:in|into|inside|on)\s+(?:the\s+|this\s+|same\s+)?(?:(?:active|current|focused|same)\s+)?(?:(?:input|text|chat|search)\s+)?(?:box|field|control|area|window)(?:\s+itself)?(?:\s+asking\s+anything)?[.!?]*$|"
+    r"\s+(?:in|into|inside|on)\s+(?:the\s+|this\s+|same\s+)?(?:(?:active|current|focused|same)\s+)(?:(?:input|text|chat|search)\s+)?(?:box|field|control|area|window)(?:\s+itself)?(?:\s+asking\s+anything)?[.!?]*$|"
+    r"\s+(?:in|into|inside|on)\s+(?:this|the\s+same)\s+(?:box|field|control|area|window)(?:\s+itself)?[.!?]*$|"
     r"\s+(?:right\s+)?here(?:\s+in\s+(?:this|the\s+current)\s+window)?[.!?]*$",
     re.IGNORECASE,
 )
@@ -1247,12 +1306,47 @@ _FAST_CHAINED_EXTRA_RE = re.compile(
 
 def _strip_matching_quotes(text: str) -> str:
     s = text.strip()
-    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'") or (s[0] == "“" and s[-1] == "”")):
         return s[1:-1]
     return s
 
 
-def _extract_typed_body(raw_body: str, *, allow_active_box_strip: bool) -> tuple[str, bool] | None:
+def _has_quoted_literal(raw_body: str) -> bool:
+    s = raw_body.strip()
+    return len(s) >= 2 and (
+        (s[0] == '"' and '"' in s[1:])
+        or (s[0] == "'" and "'" in s[1:])
+        or (s[0] == "“" and "”" in s[1:])
+    )
+
+
+def _is_literal_write_payload(verb: str, delim: str, raw_body: str, *, allow_active_box_strip: bool) -> bool:
+    if str(verb or "").strip().lower() != "write":
+        return True
+    if delim.strip() in (":", "-"):
+        return True
+    body = _FAST_TRAIL_ENTER_RE.sub("", raw_body.strip()).strip()
+    if allow_active_box_strip:
+        body = _FAST_TRAIL_ACTIVE_BOX_RE.sub("", body).strip()
+    return _has_quoted_literal(body)
+
+
+def _split_field_and_app_hint(cand_dest: str) -> tuple[str, str]:
+    m_app = re.search(r"\s+(?:in|inside|on)\s+(?:the\s+)?(?P<app>[^,;\n]{2,40})$", cand_dest.strip(), re.I)
+    if m_app:
+        field_part = cand_dest[: m_app.start()].strip()
+        app_part = re.sub(r"\s+window$", "", m_app.group("app").strip(), flags=re.I).strip()
+        if field_part and app_part:
+            return field_part, app_part
+    return cand_dest.strip(), ""
+
+
+def _extract_typed_body(
+    raw_body: str,
+    *,
+    allow_active_box_strip: bool,
+    strip_quotes: bool = True,
+) -> tuple[str, bool] | None:
     body = raw_body.strip()
     press_enter = False
     if _FAST_TRAIL_ENTER_RE.search(body):
@@ -1260,7 +1354,8 @@ def _extract_typed_body(raw_body: str, *, allow_active_box_strip: bool) -> tuple
         body = _FAST_TRAIL_ENTER_RE.sub("", body).strip()
     if allow_active_box_strip:
         body = _FAST_TRAIL_ACTIVE_BOX_RE.sub("", body).strip()
-    body = _strip_matching_quotes(body)
+    if strip_quotes:
+        body = _strip_matching_quotes(body)
     if not body or _FAST_CHAINED_EXTRA_RE.search(body):
         return None
     return body, press_enter
@@ -1548,23 +1643,82 @@ def _find_open_hwnd_for_target(
     return 0, ""
 
 
+_last_screen_click_lock = threading.Lock()
+_last_screen_click: dict[str, Any] | None = None
+
+
+def _record_last_screen_click(target_text: str, app_hint: str = "", button: str = "left", clicks: int = 1, hwnd: int = 0) -> None:
+    global _last_screen_click
+    if not target_text:
+        return
+    with _last_screen_click_lock:
+        _last_screen_click = {
+            "target_text": target_text,
+            "app_hint": app_hint,
+            "button": button,
+            "clicks": clicks,
+            "hwnd": hwnd,
+            "at": time.monotonic(),
+        }
+
+
+def _get_last_screen_click(max_age_sec: float = 300.0) -> dict[str, Any] | None:
+    with _last_screen_click_lock:
+        if not _last_screen_click:
+            return None
+        if (time.monotonic() - float(_last_screen_click.get("at") or 0.0)) > max_age_sec:
+            return None
+        return dict(_last_screen_click)
+
+
 def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
     """Parse deterministic zero-turn OpenSky & Windows v2.6 fast-paths cleanly."""
     cleaned = " ".join((goal or "").split()).strip()
     if not cleaned:
         return None
 
+    _fg_cache: dict[str, Any] | None = None
+    def _fg_info() -> dict[str, Any]:
+        nonlocal _fg_cache
+        if _fg_cache is None:
+            _fg_cache = skydive_win32.get_foreground_window_info()
+        return _fg_cache
+
     cleaned = re.sub(r"^(?:(?:hey )?sky ?dive[, ]+|please[, ]+|(?:can|could|would) you )+", "", cleaned, flags=re.I)
+
+    # Smart persistent alarms, timers & reminders ("schedule an alarm for 7 am", "5 minute timer", etc.)
+    alarm_hit = skydive_alarms.parse_alarm_or_reminder(cleaned)
+    if alarm_hit is not None:
+        return {"kind": "alarm_skill", "alarm_skill": alarm_hit}
+
+    # Repeat last verified screen click (conversational context: "click the same button again")
+    if re.fullmatch(
+        r"(?:(?:click|tap|press|hit)(?: on)? (?:the )?same (?:button|icon|link|item|control|option)|(?:click|tap|press|hit) it|repeat(?: (?:that|the last|last) (?:click|action))?) again[.!?]*|"
+        r"(?:click|tap|press|hit)(?: on)? (?:the )?same (?:button|icon|link|item|control|option)[.!?]*",
+        cleaned, re.I,
+    ):
+        prev_click = _get_last_screen_click()
+        if prev_click:
+            return {
+                "kind": "screen_click",
+                "target_text": prev_click["target_text"],
+                "raw_target": prev_click["target_text"],
+                "app_hint": prev_click["app_hint"],
+                "action_verb": "click",
+                "button": prev_click["button"],
+                "clicks": prev_click["clicks"],
+            }
+
     if re.fullmatch(
         r"(?:(?:click|tap|press|hit) (?:the )?(?:x|close button)|close (?:it|this|the (?:photo|picture|image|pdf|document|attachment|media|viewer|preview)))\s*[.!?]*",
         cleaned, re.I,
     ):
-        foreground = skydive_win32.get_foreground_window_info()
+        foreground = _fg_info()
         if str(foreground.get("process_name") or "").lower().startswith("whatsapp"):
             return {"kind": "whatsapp_close_media"}
     if (re.search(r"\bwhats[ '’]?app\b", cleaned, re.I)
             and re.match(r"^(?:click|tap|press|hit|close|dismiss)\b", cleaned, re.I)
-            and re.search(r"\b(?:photo|picture|image|pdf|document|attachment|media|viewer|preview)\b", cleaned, re.I)
+            and re.search(r"\b(?:photo|picture|image|video|pdf|document|attachment|media|viewer|preview)\b", cleaned, re.I)
             and re.search(r"\b(?:close|dismiss|x)\b", cleaned, re.I)):
         return {"kind": "whatsapp_close_media"}
     # Preserve spaces inside quoted drafts when normalizing spoken command syntax.
@@ -1574,7 +1728,7 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
     implicit_wa = (re.match(r"^(?:(?:now|and|then|next|also)[, ]+)*(?:send|type|message|text|write|draft|enter|dm|open (?:the )?chat|(?:click|tap)(?: on)? (?:the )?chat)\b", cleaned, re.I)
                    and not _WA_NON_WHATSAPP_APP_RE.search(cleaned)
                    and not re.search(r"\bwhats[ '’]?app\b", cleaned, re.I)
-                   and (_is_whatsapp(skydive_win32.get_foreground_window_info())
+                   and (_is_whatsapp(_fg_info())
                         or (get_pending_whatsapp_draft() or {}).get("action") == "message"))
     social = actions.parse_social(cleaned, whatsapp_active=bool(implicit_wa))
     if social:
@@ -1773,7 +1927,7 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
     youtube_play = skydive_browser.parse_youtube_play(core)
     if youtube_play and (re.search(r"you\s*tube", core, re.I) or re.search(
         r"(?:^|\s|[-|])YouTube(?:\s|$)",
-        str(skydive_win32.get_foreground_window_info().get("title", "")), re.I)):
+        str(_fg_info().get("title", "")), re.I)):
         skydive_opensky.local_router.reset()
         return youtube_play
 
@@ -1783,6 +1937,22 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
             web["browser_name"], web["browser_launch"] = _resolve_browser_launch(web.pop("browser"))
         skydive_opensky.local_router.reset()
         return web
+
+    # 0c2. Close/dismiss popup/dialog/modal via visible Close button
+    if re.fullmatch(
+        r"(?:close|dismiss)(?: (?:this|the|that))? (?:popup|pop-up|dialog|dialogue|modal|banner|alert|overlay|prompt)[.!?]*",
+        core, re.I,
+    ):
+        return {
+            "kind": "screen_click",
+            "target_text": "Close",
+            "raw_target": "Close",
+            "app_hint": "",
+            "action_verb": "click",
+            "button": "left",
+            "clicks": 1,
+            "avoid_window_close": True,
+        }
 
     # 0d. Screen-First Smart Target Click (left/right/double click across UIA web/OS/popups + RapidOCR)
     if not re.search(r"\b(?:and|then)\s+(?:type|write|enter|input|delete|copy|paste|scroll|send|click|double[- ]?click|right[- ]?click)\b", core, re.IGNORECASE):
@@ -1894,17 +2064,21 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
     m_ot = _FAST_OPEN_AND_TYPE_RE.match(core)
     if m_ot:
         app_query = re.sub(r"\s+window$", "", m_ot.group("app").strip(), flags=re.I).strip()
-        parsed_body = _extract_typed_body(m_ot.group("body"), allow_active_box_strip=False)
-        if parsed_body and "," not in app_query and not re.search(r"\b(?:and|then)\b", app_query, re.I):
-            target = resolve_app_or_folder_target(app_query)
-            if target is not None and not target.get("is_folder"):
-                text_val, press_enter = parsed_body
-                return {
-                    "kind": "open_and_type",
-                    "target": target,
-                    "text": text_val,
-                    "press_enter": press_enter,
-                }
+        ot_verb = (m_ot.group("verb") or "type").strip().lower()
+        ot_delim = m_ot.group("delim") or ""
+        ot_raw_body = m_ot.group("body")
+        if _is_literal_write_payload(ot_verb, ot_delim, ot_raw_body, allow_active_box_strip=False):
+            parsed_body = _extract_typed_body(ot_raw_body, allow_active_box_strip=False)
+            if parsed_body and "," not in app_query and not re.search(r"\b(?:and|then)\b", app_query, re.I):
+                target = resolve_app_or_folder_target(app_query)
+                if target is not None and not target.get("is_folder"):
+                    text_val, press_enter = parsed_body
+                    return {
+                        "kind": "open_and_type",
+                        "target": target,
+                        "text": text_val,
+                        "press_enter": press_enter,
+                    }
 
     # 2. Direct "open/launch/start <app or folder>"
     if not any(sep in core for sep in (",", ";", "\n")) and not re.search(r"\b(?:and|then)\b", core, re.I):
@@ -1920,28 +2094,67 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
     m_type = _FAST_DIRECT_TYPE_RE.match(core)
     if m_type:
         verb = (m_type.group("verb") or "type").strip().lower()
+        delim = m_type.group("delim") or ""
         raw_type_body = m_type.group("body")
-        had_active_box_strip = bool(_FAST_TRAIL_ACTIVE_BOX_RE.search(_FAST_TRAIL_ENTER_RE.sub("", raw_type_body.strip())))
-        parsed_body = _extract_typed_body(raw_type_body, allow_active_box_strip=True)
-        if parsed_body:
-            text_val, press_enter = parsed_body
-            if verb == "ask" and not re.search(r"\b(?:without|don'?t)\s+press\s+enter\b", core, re.I):
-                press_enter = True
-            dest_match = re.search(
-                r"\s+(?:in|into|inside|on)\s+(?:the\s+)?(?P<dest>.{2,64}?)$",
-                text_val,
-                re.I,
-            )
-            if dest_match:
-                cand_dest = re.sub(r"\s+asking\s+anything$", "", dest_match.group("dest").strip(), flags=re.I).strip()
-                clean_text = _strip_matching_quotes(text_val[: dest_match.start()].strip())
-                if not clean_text:
-                    return None
-                # Explicitly active/generic input box -> strip trailing noise cleanly
-                if _ACTIVE_GENERIC_BOX_RE.match(cand_dest):
-                    return {"kind": "direct_type", "text": clean_text, "press_enter": press_enter}
-                # Named standalone app (e.g. "active Notepad window" or "Notepad") -> launch/focus & type
-                if not re.search(r"\b(?:box|field|input|search|chat|prompt|bar|textarea|address|url|form|tab|page)\b", cand_dest, re.I):
+        if _is_literal_write_payload(verb, delim, raw_type_body, allow_active_box_strip=True):
+            had_active_box_strip = bool(_FAST_TRAIL_ACTIVE_BOX_RE.search(_FAST_TRAIL_ENTER_RE.sub("", raw_type_body.strip())))
+            parsed_body = _extract_typed_body(raw_type_body, allow_active_box_strip=True, strip_quotes=False)
+            if parsed_body:
+                text_val, press_enter = parsed_body
+                if verb == "ask" and not re.search(r"\b(?:without|don'?t)\s+press\s+enter\b", core, re.I):
+                    press_enter = True
+                m_quoted_dest = re.match(
+                    r'^(?:"(?P<dq>[^"\r\n]+)"|\'(?P<sq>[^\'\r\n]+)\'|“(?P<uq>[^”\r\n]+)”)'
+                    r'(?:\s+(?P<prep>in|into|inside|on)\s+(?:the\s+)?(?P<dest>.{2,64}?))?$',
+                    text_val,
+                    re.DOTALL | re.IGNORECASE,
+                )
+                if m_quoted_dest:
+                    clean_q_text = (m_quoted_dest.group("dq") or m_quoted_dest.group("sq") or m_quoted_dest.group("uq") or "")
+                    q_dest = (m_quoted_dest.group("dest") or "").strip()
+                    q_prep = (m_quoted_dest.group("prep") or "").lower()
+                    if not q_dest:
+                        if verb != "ask" or had_active_box_strip:
+                            return {"kind": "direct_type", "text": clean_q_text, "press_enter": press_enter}
+                        return None
+                    dest_match_info = (clean_q_text, q_dest, q_prep)
+                else:
+                    dest_match = re.search(
+                        r"\s+(?P<prep>in|into|inside|on)\s+(?:the\s+)?(?P<dest>.{2,64}?)$",
+                        text_val,
+                        re.I,
+                    )
+                    if dest_match:
+                        cand_dest_raw = re.sub(r"\s+asking\s+anything$", "", dest_match.group("dest").strip(), flags=re.I).strip()
+                        clean_text_raw = _strip_matching_quotes(text_val[: dest_match.start()].strip())
+                        dest_match_info = (clean_text_raw, cand_dest_raw, dest_match.group("prep").lower())
+                    else:
+                        dest_match_info = None
+
+                if dest_match_info is not None:
+                    clean_text, cand_dest, prep = dest_match_info
+                    if not clean_text:
+                        return None
+                    # Explicitly active/generic input box -> strip trailing noise cleanly
+                    if _ACTIVE_GENERIC_BOX_RE.match(cand_dest):
+                        return {"kind": "direct_type", "text": clean_text, "press_enter": press_enter}
+                    field_hint, app_hint = _split_field_and_app_hint(cand_dest)
+                    has_field_word = bool(
+                        re.search(
+                            r"\b(?:box|field|input|search|chat|prompt|bar|textarea|address|url|form|tab|page|editor|subject|body|title|email|comment|reply)\b",
+                            cand_dest,
+                            re.I,
+                        )
+                    )
+                    if has_field_word or app_hint:
+                        return {
+                            "kind": "target_field_write",
+                            "text": clean_text,
+                            "field_hint": field_hint,
+                            "app_hint": app_hint,
+                            "press_enter": press_enter,
+                        }
+                    # Named standalone app (e.g. "active Notepad window" or "Notepad") -> launch/focus & type
                     cand_app = re.sub(r"^(?:active|current)\s+", "", cand_dest, flags=re.I)
                     cand_app = re.sub(r"\s+window$", "", cand_app, flags=re.I).strip()
                     target = resolve_app_or_folder_target(cand_app)
@@ -1966,10 +2179,24 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
                             "text": clean_text,
                             "press_enter": press_enter,
                         }
-                # Any specific web/UI element target ("in the Gemini search bar") must go to Vision+UIA/OCR click+type!
-                return None
-            if verb != "ask" or had_active_box_strip:
-                return {"kind": "direct_type", "text": text_val, "press_enter": press_enter}
+                    if prep == "into":
+                        return {
+                            "kind": "target_field_write",
+                            "text": clean_text,
+                            "field_hint": cand_dest,
+                            "app_hint": "",
+                            "press_enter": press_enter,
+                        }
+                    return None
+                if verb != "ask" or had_active_box_strip:
+                    return {"kind": "direct_type", "text": _strip_matching_quotes(text_val), "press_enter": press_enter}
+
+    # Check smart local intent (instant time/date/battery/math, Windows URIs, Indian English & rapidfuzz typos)
+    smart_hit = skydive_smart_intent.match_smart_local_intent(cleaned)
+    if smart_hit is not None:
+        if smart_hit["skill"] in ("instant_reply", "battery_status", "open_uri"):
+            return {"kind": "smart_intent", "smart_intent": smart_hit}
+        return {"kind": "os_skill", "os_skill": smart_hit}
 
     return None
 
@@ -2295,6 +2522,7 @@ async def _try_fast_path_v2(
     screen_h: int,
     verify_against_vault: bool,
     require_safety_confirmations: bool,
+    confirm_whatsapp: bool = True,
     show_overlay: bool,
 ) -> dict[str, Any] | None:
     """Execute deterministic zero-turn OpenSky & Windows fast-paths cleanly."""
@@ -2386,7 +2614,7 @@ async def _try_fast_path_v2(
     if parsed is None:
         return None
 
-    if require_safety_confirmations and parsed["kind"] not in ("os_skill", "opensky_local", "whatsapp_send", "whatsapp_confirm", "whatsapp_call", "whatsapp_close_media", "youtube_comment", "social_unclear"):
+    if require_safety_confirmations and parsed["kind"] not in ("os_skill", "opensky_local", "alarm_skill", "smart_intent", "whatsapp_send", "whatsapp_confirm", "whatsapp_call", "whatsapp_close_media", "youtube_comment", "social_unclear"):
         check_fn = "launch_target" if parsed["kind"] == "open_target" else "type"
         flagged, _ = _requires_strict_policy_confirmation(
             check_fn,
@@ -2443,6 +2671,59 @@ async def _try_fast_path_v2(
             used_model=used_model,
         )
         runtime.emit("step", {"session_id": session_id, "model_used": used_model, "step": emitted})
+
+    if kind == "alarm_skill":
+        t0 = time.perf_counter()
+        askill = parsed["alarm_skill"]
+        skill_name = askill["skill"]
+        args = askill.get("args") or {}
+        if skill_name == "set_alarm":
+            due_dt = datetime.fromtimestamp(float(args["due_ts"]))
+            res_al = await asyncio.to_thread(
+                skydive_alarms.create_alarm,
+                due_dt,
+                str(args.get("label") or ""),
+                kind=str(args.get("kind") or "alarm"),
+            )
+            summary = res_al["summary"]
+        elif skill_name == "list_alarms":
+            active = await asyncio.to_thread(skydive_alarms.list_alarms)
+            if not active:
+                summary = "You have no active alarms or reminders."
+            else:
+                lines = [f"• {a['label']} ({a['due_local']})" for a in active[:8]]
+                summary = f"Active alarms ({len(active)}): " + "; ".join(lines)
+        elif skill_name == "cancel_alarm":
+            removed = await asyncio.to_thread(skydive_alarms.cancel_matching_alarms, str(args.get("query") or ""))
+            summary = f"Cancelled {removed} alarm(s)." if removed else "No matching active alarm found."
+        else:
+            return None
+        step_ms = int((time.perf_counter() - t0) * 1000)
+        await _record_step(1, skill_name, args, summary, step_ms)
+        return {"used_model": "skydive-alarms", "step_count": 1, "ok": True, "final_summary": summary}
+
+    if kind == "smart_intent":
+        t0 = time.perf_counter()
+        si = parsed["smart_intent"]
+        s_name = si["skill"]
+        s_args = si.get("args") or {}
+        if s_name == "instant_reply":
+            summary = str(s_args.get("summary") or "")
+        elif s_name == "battery_status":
+            res_bat = await asyncio.to_thread(skydive_smart_intent.get_battery_status)
+            summary = res_bat["summary"]
+        elif s_name == "open_uri":
+            res_uri = await asyncio.to_thread(
+                skydive_smart_intent.execute_smart_uri,
+                str(s_args.get("uri") or ""),
+                str(s_args.get("label") or "App"),
+            )
+            summary = res_uri["summary"]
+        else:
+            return None
+        step_ms = int((time.perf_counter() - t0) * 1000)
+        await _record_step(1, s_name, s_args, summary, step_ms)
+        return {"used_model": str(si.get("routed_by") or "local-smart-intent"), "step_count": 1, "ok": True, "final_summary": summary}
 
     if kind == "open_target":
         target = parsed["target"]
@@ -2714,6 +2995,8 @@ async def _try_fast_path_v2(
                 return missed("Text recognition timed out. No click was made.")
         if not hit or hit.get("ambiguous"):
             return missed(f"Could not uniquely identify '{target_text}' in the active window. No click was made.")
+        if parsed.get("avoid_window_close") and int(hit.get("norm_y") or 0) < 55 and int(hit.get("norm_x") or 0) > 940:
+            return missed("Only the main window Close button was found, not a popup Close button. No click was made.")
         if _is_whatsapp(original) and re.match(
             r"^(?:send|(?:start )?(?:(?:voice|audio|video) )?call)\b", hit["name"], re.I
         ):
@@ -2759,6 +3042,13 @@ async def _try_fast_path_v2(
                 norm_y=hit["norm_y"],
                 actual_x=px,
                 actual_y=py,
+            )
+            _record_last_screen_click(
+                str(hit["name"]),
+                app_hint=str(parsed.get("app_hint") or ""),
+                button=mouse_btn,
+                clicks=mouse_clicks,
+                hwnd=int(fg.get("hwnd") or 0),
             )
             return {"used_model": f"screen-first-{hit['source']}", "step_count": 1,
                     "final_summary": f"Requested {step_action} on '{hit['name']}'. App response not verified."}
@@ -2946,12 +3236,12 @@ async def _try_fast_path_v2(
                                 return []
                             viewer_clicked = True
                             deadline = time.monotonic() + seconds
-                        if await _async_abortable_sleep(runtime, .06):
+                        if await _async_abortable_sleep(runtime, .03):
                             break
                         continue
                 if on_target() and check(rows):
                     return rows
-                if time.monotonic() >= deadline or await _async_abortable_sleep(runtime, .055):
+                if time.monotonic() >= deadline or await _async_abortable_sleep(runtime, .025):
                     break
             return []
 
@@ -3130,6 +3420,22 @@ async def _try_fast_path_v2(
                 return stopped("Could not verify the editor contents. Nothing submitted.")
             if cancel:
                 return await recorded("cancel_draft", "Draft cleared. Nothing submitted.")
+            # Instant direct WhatsApp send when confirm_whatsapp is disabled (local desktop fast mode).
+            # Always keeps exact recipient verification, compose-box verification & viewer close active!
+            if not confirm_whatsapp and not youtube and not call:
+                send_rows = await observe(
+                    lambda r: (editor_for(r) or {}).get("value") == message and actions.submit_button(r, editor_for(r), False),
+                    1.5,
+                    stage="submit",
+                )
+                send_editor = editor_for(send_rows)
+                send_btn = actions.submit_button(send_rows, send_editor, False) if send_editor else None
+                if not send_btn or not send_editor or send_editor.get("value") != message or not on_target():
+                    return stopped("Could not verify recipient, text, and Send button. Nothing submitted.")
+                await _click_uia_item(send_btn)
+                cleared = await observe(lambda r: (editor_for(r) or {}).get("value") == "", .45, stage="editor")
+                result = "The editor cleared." if cleared else "The editor did not visibly clear."
+                return await recorded("whatsapp_direct_send", f"Sent to {recipient}: {message}. {result}")
             summary = (f"Drafted public YouTube comment on {recipient}" if youtube else f"Drafted WhatsApp message for {recipient}")
             summary += f" — {message}. Say 'confirm' to submit or 'cancel'."
         set_pending_whatsapp_draft({"contact": contact, "recipient": recipient, "message": message,
@@ -3358,19 +3664,87 @@ async def _try_fast_path_v2(
             "final_summary": f"Opened {target['name']} and typed {len(text_to_type)} characters cleanly.",
         }
 
+    if kind == "target_field_write":
+        text_to_type = str(parsed["text"])
+        field_hint = str(parsed.get("field_hint") or "").strip()
+        app_hint = str(parsed.get("app_hint") or "").strip()
+        press_enter = bool(parsed.get("press_enter"))
+        target_hwnd = 0
+        if app_hint:
+            win = await asyncio.to_thread(skydive_os_skills._find_matching_window, app_hint, exclude_veritas=True)
+            if not win or not win.get("hwnd"):
+                return {
+                    "used_model": "skydive-writer",
+                    "step_count": 0,
+                    "ok": False,
+                    "final_summary": f"Could not find open window for '{app_hint}'.",
+                }
+            target_hwnd = int(win["hwnd"])
+
+        t0 = time.perf_counter()
+        if show_overlay:
+            overlay_controller.show_status(
+                f"VERITAS SKYDIVE v2 · Writing into {field_hint or 'target field'} · ESC x2 ABORT",
+                color="#14b8a6",
+                visible=True,
+                ttl_ms=10000,
+            )
+        write_res = await asyncio.to_thread(
+            skydive_writer.insert_text_anywhere,
+            text=text_to_type,
+            mode="target_field",
+            target_hwnd=target_hwnd,
+            target_hint=field_hint,
+            press_enter=press_enter,
+            hide_overlay_first=False,
+            confirm_whatsapp=confirm_whatsapp,
+            require_safety_confirmations=require_safety_confirmations,
+        )
+        step_ms = int((time.perf_counter() - t0) * 1000)
+        if not write_res.get("inserted"):
+            return {
+                "used_model": "skydive-writer",
+                "step_count": 0,
+                "ok": False,
+                "final_summary": str(write_res.get("reason") or "Could not insert into target field."),
+            }
+        await _record_step(
+            1,
+            "write_field",
+            {"text": text_to_type, "field_hint": field_hint, "app_hint": app_hint, **write_res},
+            f"Write text into {write_res.get('field_name') or field_hint}",
+            step_ms,
+        )
+        return {
+            "used_model": "skydive-writer",
+            "step_count": 1,
+            "ok": True,
+            "final_summary": str(write_res.get("summary") or f"Inserted {len(text_to_type)} characters into {field_hint}."),
+        }
+
     if kind == "direct_type":
         text_to_type = str(parsed["text"])
         press_enter = bool(parsed["press_enter"])
         fg_info = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
         fg_title = str(fg_info.get("title") or "")
         fg_proc = str(fg_info.get("process_name") or "").lower()
-        if _is_veritas_browser_window(fg_title, fg_proc) or fg_proc in _EXCLUDED_PROC_NAMES:
+        if _is_veritas_browser_window(fg_title, fg_proc):
             return None
 
         uia = await asyncio.to_thread(capture_uia_controls_sync, 16, 0.9)
         fg_ctrls = [c for c in uia if c.get("source") == "foreground"]
+        if any(c.get("focused") and (c.get("is_password") or skydive_writer.is_password_control(c)) for c in fg_ctrls):
+            return {
+                "used_model": used_model,
+                "step_count": 0,
+                "ok": False,
+                "final_summary": "Password fields are protected; please type directly in the app.",
+            }
         has_active_or_editable = any(c.get("focused") or c.get("editable") for c in fg_ctrls)
-        if not fg_info.get("hwnd") or (not fg_title and not has_active_or_editable):
+        gui_focus_raw = await asyncio.to_thread(skydive_win32.get_gui_focus_info, int(fg_info.get("hwnd") or 0))
+        gui_focus = gui_focus_raw if isinstance(gui_focus_raw, dict) else {}
+        has_gui_focus = bool(gui_focus.get("caret_active") or gui_focus.get("hwnd_focus"))
+        if not fg_info.get("hwnd") or (not fg_title and not has_active_or_editable and not has_gui_focus):
             return None
 
         if not any(c.get("focused") for c in fg_ctrls) and fg_proc == "notepad.exe":
@@ -3562,6 +3936,35 @@ _groq_cooldown_lock = threading.Lock()
 _groq_model_cooldowns: dict[str, float] = {}
 
 
+def _is_openai_compat_configured() -> bool:
+    prov = _get_providers_module()
+    if prov is not None:
+        try:
+            return bool(prov.is_openai_compat_configured())
+        except Exception:
+            pass
+    return bool(
+        str(getattr(settings, "openai_api_key", "") or "").strip()
+        or str(getattr(settings, "openai_base_url", "") or "").strip()
+    )
+
+
+def _resolve_openai_compat_key_for_engine() -> str:
+    prov = _get_providers_module()
+    if prov is not None:
+        try:
+            cfg = prov.resolve_openai_compat_config()
+            return str(cfg.get("api_key") or "")
+        except Exception:
+            pass
+    raw_key = str(getattr(settings, "openai_api_key", "") or "").strip()
+    if raw_key:
+        return raw_key
+    if str(getattr(settings, "openai_base_url", "") or "").strip():
+        return "local-no-key"
+    return ""
+
+
 def _generate_openai_compat_uia_step_sync(
     api_key: str,
     grounded_prompt: str,
@@ -3570,21 +3973,38 @@ def _generate_openai_compat_uia_step_sync(
     step_history: list[str],
     png_bytes: bytes | None = None,
 ) -> tuple[Any, str]:
-    """Hybrid UIA + RapidOCR failover via Groq (gsk_*) or OpenAI APIs when Gemini ComputerUse fails/429s."""
+    """Hybrid UIA + RapidOCR failover via unified providers service or direct OpenAI/Groq fallback."""
+    prov = _get_providers_module()
+    if prov is not None:
+        return prov.plan_openai_compat_step_sync(
+            grounded_prompt,
+            goal,
+            mode,
+            step_history,
+            png_bytes=png_bytes,
+            api_key=api_key or None,
+        )
+
     from openai import OpenAI
 
-    is_groq = api_key.startswith("gsk_")
-    base_url = "https://api.groq.com/openai/v1" if is_groq else None
+    base_url_cfg = str(getattr(settings, "openai_base_url", "") or "").strip() or None
+    model_cfg = str(getattr(settings, "openai_model", "") or "").strip()
+    is_groq = (not base_url_cfg) and api_key.startswith("gsk_")
+    base_url = base_url_cfg or ("https://api.groq.com/openai/v1" if is_groq else None)
     all_candidates = (
-        ("qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b")
-        if is_groq
-        else ("gpt-4o-mini", "gpt-4.1-mini")
+        (model_cfg,)
+        if model_cfg
+        else (
+            ("qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b")
+            if is_groq
+            else ("gpt-4o-mini", "gpt-4.1-mini")
+        )
     )
     now_mono = time.monotonic()
     with _groq_cooldown_lock:
         candidates = [m for m in all_candidates if _groq_model_cooldowns.get(m, 0.0) <= now_mono] or list(all_candidates)
 
-    client = OpenAI(api_key=api_key, base_url=base_url, timeout=7.0, max_retries=0)
+    client = OpenAI(api_key=api_key or "local-no-key", base_url=base_url, timeout=7.0, max_retries=0)
     prompt = skydive_grounding.build_planner_prompt(goal, mode, step_history, grounded_prompt)
     last_err: Exception | None = None
 
@@ -3628,52 +4048,75 @@ def _generate_computer_use_step_sync(
     step_history: list[str] | None = None,
     abort_flag: threading.Event | None = None,
 ) -> tuple[Any, str]:
-    """Interpret unresolved commands locally, then try configured cloud providers."""
+    """Interpret unresolved commands locally or via configured providers respecting settings.ai_provider."""
     from google import genai
     from google.genai import types
 
     if abort_flag is not None and abort_flag.is_set():
         raise _SkydiveAbortedError("Aborted before model call")
 
+    ai_provider = str(getattr(settings, "ai_provider", "auto") or "auto").strip().lower()
+    if ai_provider not in ("auto", "ollama", "openai_compat", "gemini"):
+        ai_provider = "auto"
+
     pool = MODEL_POOLS.get(speed_tier, MODEL_POOLS["fast"])
     last_exc: Exception | None = None
     cached_grounded_prompt: str | None = None
+    preferred_ollama_model = str(getattr(settings, "ollama_model", "") or "").strip()
 
-    # Deterministic routes run before this function. For interpreted desktop
-    # steps, use an installed local model before any configured cloud provider.
-    ollama_info = probe_local_ollama() if goal.strip() else {"available": False}
-    if ollama_info["available"] and goal.strip():
-        try:
-            sw, sh = get_primary_screen_size()
-            grounded = skydive_grounding.collect_grounded_screen_elements(
-                sw, sh, image_bytes=latest_png_bytes, include_ocr_on_sparse=True,
-            )
-            cached_grounded_prompt = str(grounded.get("prompt_text") or "")
-            if latest_png_bytes and ollama_info["vision_models"]:
-                model = ollama_info["vision_models"][0]
-                return _generate_ollama_vision_step_sync(
-                    model, ollama_info["base_url"], latest_png_bytes, goal, mode,
-                    step_history or [], grounded_prompt=cached_grounded_prompt,
+    # 1. Local Ollama (first in "auto", and strictly isolated when ai_provider == "ollama")
+    if ai_provider in ("auto", "ollama"):
+        ollama_info = probe_local_ollama() if (goal.strip() or ai_provider == "ollama") else {"available": False}
+        if ollama_info.get("available") and goal.strip():
+            try:
+                sw, sh = get_primary_screen_size()
+                grounded = skydive_grounding.collect_grounded_screen_elements(
+                    sw, sh, image_bytes=latest_png_bytes, include_ocr_on_sparse=True,
                 )
-            if ollama_info["chat_models"]:
-                model = next((m for m in ollama_info["chat_models"] if "qwen2.5" in m.lower()),
-                             ollama_info["chat_models"][0])
-                return _generate_ollama_uia_step_sync(
-                    model, ollama_info["base_url"], cached_grounded_prompt, goal,
-                    mode, step_history or [],
-                )
-        except Exception as local_exc:
-            last_exc = local_exc
-            logger.warning("Local Ollama planner unavailable; trying configured providers: %s", type(local_exc).__name__)
+                cached_grounded_prompt = str(grounded.get("prompt_text") or "")
+                vision_models = list(ollama_info.get("vision_models") or [])
+                chat_models = list(ollama_info.get("chat_models") or [])
+                if latest_png_bytes and vision_models:
+                    model = (
+                        preferred_ollama_model
+                        if preferred_ollama_model and preferred_ollama_model in vision_models
+                        else vision_models[0]
+                    )
+                    return _generate_ollama_vision_step_sync(
+                        model, ollama_info["base_url"], latest_png_bytes, goal, mode,
+                        step_history or [], grounded_prompt=cached_grounded_prompt,
+                    )
+                if chat_models:
+                    model = (
+                        preferred_ollama_model
+                        if preferred_ollama_model and preferred_ollama_model in chat_models
+                        else next((m for m in chat_models if "qwen2.5" in m.lower()), chat_models[0])
+                    )
+                    return _generate_ollama_uia_step_sync(
+                        model, ollama_info["base_url"], cached_grounded_prompt, goal,
+                        mode, step_history or [],
+                    )
+                if ai_provider == "ollama":
+                    raise RuntimeError("Local Ollama is running, but no models are installed.")
+            except Exception as local_exc:
+                last_exc = local_exc
+                if ai_provider == "ollama":
+                    raise RuntimeError(f"Local Ollama planner failed (AI_PROVIDER=ollama): {local_exc}") from local_exc
+                logger.warning("Local Ollama planner unavailable; trying configured providers: %s", type(local_exc).__name__)
+        elif ai_provider == "ollama":
+            raise RuntimeError("Local Ollama provider is selected (AI_PROVIDER=ollama), but Ollama is offline or unavailable.")
 
-    # Configured providers remain available when the local model is absent or fails.
-    if (
-        speed_tier == "fast"
+    # 2. Fast-tier OpenAI-compat (or explicit ai_provider == "openai_compat")
+    if ai_provider == "openai_compat" or (
+        ai_provider == "auto"
+        and speed_tier == "fast"
         and goal.strip()
         and latest_png_bytes is not None
-        and settings.openai_api_key.strip()
+        and _is_openai_compat_configured()
         and not _PIXEL_VISION_GOAL_RE.search(goal)
     ):
+        if ai_provider == "openai_compat" and not _is_openai_compat_configured():
+            raise RuntimeError("OpenAI-compatible provider selected, but neither OPENAI_API_KEY nor OPENAI_BASE_URL is configured.")
         try:
             sw, sh = get_primary_screen_size()
             grounded_fast = skydive_grounding.collect_grounded_screen_elements(
@@ -3683,9 +4126,9 @@ def _generate_computer_use_step_sync(
                 include_ocr_on_sparse=True,
             )
             cached_grounded_prompt = str(grounded_fast.get("prompt_text") or "")
-            if grounded_fast.get("elements"):
+            if ai_provider == "openai_compat" or grounded_fast.get("elements"):
                 return _generate_openai_compat_uia_step_sync(
-                    settings.openai_api_key.strip(),
+                    _resolve_openai_compat_key_for_engine(),
                     cached_grounded_prompt,
                     goal,
                     mode,
@@ -3693,82 +4136,91 @@ def _generate_computer_use_step_sync(
                     png_bytes=latest_png_bytes,
                 )
         except Exception as fast_exc:
-            logger.warning("Skydive Groq fast-first skipped cleanly: %s", str(fast_exc)[:140])
+            if ai_provider == "openai_compat":
+                raise RuntimeError(f"OpenAI-compatible planner failed: {fast_exc}") from fast_exc
+            logger.warning("Skydive OpenAI-compat fast-first skipped cleanly: %s", str(fast_exc)[:140])
 
-    if settings.gemini_api_key.strip():
-        base_tools = [
-            types.Tool(
-                computer_use=types.ComputerUse(
-                    environment=types.Environment.ENVIRONMENT_DESKTOP,
-                    enable_prompt_injection_detection=True,
-                )
-            )
-        ]
-        # Skip models currently inside a long daily 429 lockout
-        now_ts = time.monotonic()
-        active_pool = _active_skydive_models(pool)
-        with _skydive_cooldown_lock:
-            candidates = [m for m in active_pool if (_skydive_model_cooldowns.get(m, 0.0) - now_ts) < 120.0]
-        if not candidates:
-            last_exc = RuntimeError("All Gemini Computer Use models are cooling down after quota/internal errors.")
-
-        for model_id in candidates:
-            if abort_flag is not None and abort_flag.is_set():
-                raise _SkydiveAbortedError("Aborted during model rotation")
-
-            is_hydrogen = "hydrogen" in model_id
-            cfg_kwargs: dict[str, Any] = {
-                "system_instruction": system_instruction,
-                "tools": base_tools,
-            }
-            if hasattr(types, "AutomaticFunctionCallingConfig"):
-                cfg_kwargs["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(disable=True)
-            if is_hydrogen and hasattr(types, "ThinkingConfig") and hasattr(types, "ThinkingLevel"):
-                cfg_kwargs["thinking_config"] = types.ThinkingConfig(
-                    thinking_level=types.ThinkingLevel.HIGH,
-                    include_thoughts=True,
-                )
-            cfg = types.GenerateContentConfig(**cfg_kwargs)
-            timeout_ms = 20000 if is_hydrogen else 14000
-            client = genai.Client(
-                api_key=settings.gemini_api_key.strip(),
-                http_options=types.HttpOptions(
-                    timeout=timeout_ms,
-                    retry_options=types.HttpRetryOptions(attempts=1),
-                ),
-            )
-            sanitized_contents = _sanitize_contents_for_gemini(contents)
-            max_attempts = 2 if model_id in ("gemini-3.5-flash-lite", "gemini-3.5-flash") else 1
-            for attempt in range(max_attempts):
-                if abort_flag is not None and abort_flag.is_set():
-                    raise _SkydiveAbortedError("Aborted before retry")
-                try:
-                    resp = client.models.generate_content(
-                        model=model_id,
-                        contents=sanitized_contents,
-                        config=cfg,
+    # 3. Gemini Computer Use (when ai_provider in ("auto", "gemini"))
+    if ai_provider in ("auto", "gemini"):
+        if settings.gemini_api_key.strip():
+            base_tools = [
+                types.Tool(
+                    computer_use=types.ComputerUse(
+                        environment=types.Environment.ENVIRONMENT_DESKTOP,
+                        enable_prompt_injection_detection=True,
                     )
-                    return resp, model_id
-                except Exception as exc:
-                    last_exc = exc
-                    if "thought_signature" in str(exc).lower():
-                        logger.warning("Gemini model %s rejected unsigned history; failing over to Hybrid UIA+OCR.", model_id)
+                )
+            ]
+            # Skip models currently inside a long daily 429 lockout
+            now_ts = time.monotonic()
+            active_pool = _active_skydive_models(pool)
+            with _skydive_cooldown_lock:
+                candidates = [m for m in active_pool if (_skydive_model_cooldowns.get(m, 0.0) - now_ts) < 120.0]
+            if not candidates:
+                last_exc = RuntimeError("All Gemini Computer Use models are cooling down after quota/internal errors.")
+
+            for model_id in candidates:
+                if abort_flag is not None and abort_flag.is_set():
+                    raise _SkydiveAbortedError("Aborted during model rotation")
+
+                is_hydrogen = "hydrogen" in model_id
+                cfg_kwargs: dict[str, Any] = {
+                    "system_instruction": system_instruction,
+                    "tools": base_tools,
+                }
+                if hasattr(types, "AutomaticFunctionCallingConfig"):
+                    cfg_kwargs["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(disable=True)
+                if is_hydrogen and hasattr(types, "ThinkingConfig") and hasattr(types, "ThinkingLevel"):
+                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(
+                        thinking_level=types.ThinkingLevel.HIGH,
+                        include_thoughts=True,
+                    )
+                cfg = types.GenerateContentConfig(**cfg_kwargs)
+                timeout_ms = 20000 if is_hydrogen else 14000
+                client = genai.Client(
+                    api_key=settings.gemini_api_key.strip(),
+                    http_options=types.HttpOptions(
+                        timeout=timeout_ms,
+                        retry_options=types.HttpRetryOptions(attempts=1),
+                    ),
+                )
+                sanitized_contents = _sanitize_contents_for_gemini(contents)
+                max_attempts = 2 if model_id in ("gemini-3.5-flash-lite", "gemini-3.5-flash") else 1
+                for attempt in range(max_attempts):
+                    if abort_flag is not None and abort_flag.is_set():
+                        raise _SkydiveAbortedError("Aborted before retry")
+                    try:
+                        resp = client.models.generate_content(
+                            model=model_id,
+                            contents=sanitized_contents,
+                            config=cfg,
+                        )
+                        return resp, model_id
+                    except Exception as exc:
+                        last_exc = exc
+                        if "thought_signature" in str(exc).lower():
+                            logger.warning("Gemini model %s rejected unsigned history; failing over to Hybrid UIA+OCR.", model_id)
+                            break
+                        if not _is_transient_skydive_error(exc):
+                            raise
+                        if attempt + 1 < max_attempts and _is_retryable_503_spike(exc):
+                            logger.warning("Skydive brief retry on %s after 503 spike: %s", model_id, str(exc)[:120])
+                            if abort_flag is not None:
+                                if abort_flag.wait(1.0):
+                                    raise _SkydiveAbortedError("Aborted during 503 backoff")
+                            else:
+                                time.sleep(1.0)
+                            continue
+                        _record_skydive_model_cooldown(model_id, exc)
+                        logger.warning("Skydive rotating away from model %s due to: %s", model_id, str(exc)[:140])
                         break
-                    if not _is_transient_skydive_error(exc):
-                        raise
-                    if attempt + 1 < max_attempts and _is_retryable_503_spike(exc):
-                        logger.warning("Skydive brief retry on %s after 503 spike: %s", model_id, str(exc)[:120])
-                        if abort_flag is not None:
-                            if abort_flag.wait(1.0):
-                                raise _SkydiveAbortedError("Aborted during 503 backoff")
-                        else:
-                            time.sleep(1.0)
-                        continue
-                    _record_skydive_model_cooldown(model_id, exc)
-                    logger.warning("Skydive rotating away from model %s due to: %s", model_id, str(exc)[:140])
-                    break
-    else:
-        last_exc = RuntimeError("GEMINI_API_KEY is not configured in .env")
+        else:
+            last_exc = RuntimeError("GEMINI_API_KEY is not configured in .env")
+            if ai_provider == "gemini":
+                raise last_exc
+
+    if ai_provider == "gemini":
+        raise RuntimeError("Gemini planner could not interpret this command.") from last_exc
 
     if abort_flag is not None and abort_flag.is_set():
         raise _SkydiveAbortedError("Aborted before fallback")
@@ -3786,13 +4238,12 @@ def _generate_computer_use_step_sync(
         )
         grounded_prompt = str(grounded.get("prompt_text") or "")
 
-    # Tier 2 Failover: Groq / OpenAI UIA + OCR Grounding
-    oai_key = settings.openai_api_key.strip()
-    if oai_key:
+    # Tier 2 Failover: OpenAI-compat / Groq / OpenAI UIA + OCR Grounding
+    if ai_provider == "auto" and _is_openai_compat_configured():
         try:
-            logger.info("Failing over to Hybrid UIA+OCR planner (Groq/OpenAI) after Gemini unavailability")
+            logger.info("Failing over to Hybrid UIA+OCR planner (OpenAI-compat/Groq) after Gemini unavailability")
             return _generate_openai_compat_uia_step_sync(
-                oai_key,
+                _resolve_openai_compat_key_for_engine(),
                 grounded_prompt,
                 goal,
                 mode,
@@ -3800,7 +4251,7 @@ def _generate_computer_use_step_sync(
                 png_bytes=latest_png_bytes,
             )
         except Exception as oai_exc:
-            logger.warning("Groq/OpenAI UIA failover failed cleanly: %s", str(oai_exc)[:160])
+            logger.warning("OpenAI-compat/Groq UIA failover failed cleanly: %s", str(oai_exc)[:160])
 
     raise RuntimeError("No planner could interpret this command. Try a specific app or visible control.") from last_exc
 
@@ -4166,6 +4617,7 @@ async def run_skydive_session_loop(
     speed_tier: str = "fast",
     verify_against_vault: bool = True,
     require_safety_confirmations: bool = True,
+    confirm_whatsapp: bool = True,
     notify_whatsapp: bool = True,
     show_overlay: bool = True,
     auto_minimize_browser: bool = True,
@@ -4203,6 +4655,7 @@ async def run_skydive_session_loop(
             screen_h=screen_h,
             verify_against_vault=verify_against_vault,
             require_safety_confirmations=require_safety_confirmations,
+            confirm_whatsapp=confirm_whatsapp,
             show_overlay=show_overlay,
         )
         blocked = False
@@ -4716,6 +5169,7 @@ def launch_skydive_session(
     speed_tier: str = "fast",
     verify_against_vault: bool = True,
     require_safety_confirmations: bool = True,
+    confirm_whatsapp: bool = True,
     notify_whatsapp: bool = True,
     show_overlay: bool = True,
     auto_minimize_browser: bool = True,
@@ -4753,6 +5207,7 @@ def launch_skydive_session(
             speed_tier=speed_tier,
             verify_against_vault=verify_against_vault,
             require_safety_confirmations=require_safety_confirmations,
+            confirm_whatsapp=confirm_whatsapp,
             notify_whatsapp=notify_whatsapp,
             show_overlay=show_overlay,
             auto_minimize_browser=auto_minimize_browser,

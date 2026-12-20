@@ -56,3 +56,25 @@ def test_web_pairing():
             assert launch.call_args.kwargs["require_safety_confirmations"] is True
         assert client.post(BASE+"/disconnect",headers=headers).status_code == 200
         assert client.get(BASE+"/app-packs",headers=headers).status_code == 401
+
+
+def test_pair_ping_and_lna_headers():
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        ping = client.get(BASE + "/pair-ping", headers=WEB)
+        assert ping.status_code == 200
+        assert ping.json()["ok"] is True
+        assert ping.json()["app"] == "windows-skydive"
+        assert ping.headers["access-control-allow-origin"] == SITE
+        assert "access-control-request-private-network" in ping.headers["vary"].lower()
+        opt = client.options(
+            BASE + "/pair-ping",
+            headers={**WEB, "Access-Control-Request-Method": "GET", "Access-Control-Request-Private-Network": "true"},
+        )
+        assert opt.status_code == 204
+        assert opt.headers["access-control-allow-private-network"] == "true"
+        assert client.get(BASE + "/pair-ping", headers={"Origin": "https://evil.example"}).status_code == 403
+        ipv6_local = {"Origin": "http://[::1]:8000", "X-Skydive-Local": "1"}
+        assert client.post(BASE + "/pair-code", headers=ipv6_local).status_code == 200
+        state = client.get(BASE + "/pair-state").json()
+        assert state["connected"] is False
+        assert state["code_expires_in_sec"] > 0

@@ -283,6 +283,20 @@ class INPUT(ctypes.Structure):
     ]
 
 
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
 _user32 = ctypes.WinDLL("user32", use_last_error=True) if sys.platform == "win32" else None
 _shell32 = ctypes.WinDLL("shell32", use_last_error=True) if sys.platform == "win32" else None
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True) if sys.platform == "win32" else None
@@ -328,6 +342,22 @@ if _user32 is not None:
     _user32.SetForegroundWindow.restype = wintypes.BOOL
     _user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
     _user32.SetWindowPos.restype = wintypes.BOOL
+    _user32.IsWindow.argtypes = [wintypes.HWND]
+    _user32.IsWindow.restype = wintypes.BOOL
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(_GUITHREADINFO)]
+    _user32.GetGUIThreadInfo.restype = wintypes.BOOL
+    _user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    _user32.BringWindowToTop.restype = wintypes.BOOL
+    _user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    _user32.AttachThreadInput.restype = wintypes.BOOL
+    _user32.OpenClipboard.argtypes = [wintypes.HWND]
+    _user32.OpenClipboard.restype = wintypes.BOOL
+    _user32.EmptyClipboard.argtypes = []
+    _user32.EmptyClipboard.restype = wintypes.BOOL
+    _user32.CloseClipboard.argtypes = []
+    _user32.CloseClipboard.restype = wintypes.BOOL
 
 
 def ensure_thread_dpi() -> None:
@@ -448,6 +478,59 @@ def get_foreground_window_info() -> dict[str, Any]:
         "process_name": proc_name,
         "rect": rect_dict,
     }
+
+
+def get_gui_focus_info(hwnd: int = 0) -> dict[str, Any]:
+    """Inspect Win32 GUI focus & caret state via GetGUIThreadInfo without mutating focus."""
+    default: dict[str, Any] = {
+        "hwnd": int(hwnd or 0),
+        "hwnd_active": 0,
+        "hwnd_focus": 0,
+        "hwnd_caret": 0,
+        "caret_active": False,
+        "caret_rect": {"left": 0, "top": 0, "right": 0, "bottom": 0},
+        "flags": 0,
+    }
+    if sys.platform != "win32" or _user32 is None:
+        return default
+    ensure_thread_dpi()
+    try:
+        target_hwnd = int(hwnd or 0) or int(_user32.GetForegroundWindow() or 0)
+        if not target_hwnd:
+            return default
+        tid = int(_user32.GetWindowThreadProcessId(target_hwnd, None) or 0)
+        if not tid:
+            return {**default, "hwnd": target_hwnd}
+        gti = _GUITHREADINFO()
+        gti.cbSize = ctypes.sizeof(_GUITHREADINFO)
+        if not _user32.GetGUIThreadInfo(tid, ctypes.byref(gti)):
+            return {**default, "hwnd": target_hwnd}
+        hwnd_active = int(gti.hwndActive or 0)
+        hwnd_focus = int(gti.hwndFocus or 0)
+        hwnd_caret = int(gti.hwndCaret or 0)
+        flags = int(gti.flags or 0)
+        rc = gti.rcCaret
+        caret_rect = {
+            "left": int(rc.left),
+            "top": int(rc.top),
+            "right": int(rc.right),
+            "bottom": int(rc.bottom),
+        }
+        has_caret_rect = (int(rc.right) > int(rc.left)) or (int(rc.bottom) > int(rc.top))
+        gui_caretblinking = 0x0001
+        caret_active = bool(hwnd_caret or (flags & gui_caretblinking) or has_caret_rect)
+        return {
+            "hwnd": target_hwnd,
+            "hwnd_active": hwnd_active,
+            "hwnd_focus": hwnd_focus,
+            "hwnd_caret": hwnd_caret,
+            "caret_active": caret_active,
+            "caret_rect": caret_rect,
+            "flags": flags,
+        }
+    except Exception as exc:
+        logger.debug("get_gui_focus_info failed: %s", exc)
+        return default
 
 
 def _send_inputs(inputs: list[INPUT]) -> int:
@@ -852,7 +935,7 @@ def press_key(key_name: str, hold_seconds: float = 0.015) -> None:
     _send_inputs([_make_vk_input(vk, key_up=True, extended=is_ext)])
 
 
-def send_hotkey(keys: Sequence[str] | str, hold_seconds: float = 0.025) -> None:
+def send_hotkey(keys: Sequence[str] | str, hold_seconds: float = 0.025) -> bool:
     """Press a key chord cleanly via Win32 SendInput and release in reverse order."""
     ensure_thread_dpi()
     if isinstance(keys, str):
@@ -864,17 +947,21 @@ def send_hotkey(keys: Sequence[str] | str, hold_seconds: float = 0.025) -> None:
 
     resolved = [resolve_vk(k) for k in key_list]
     pressed: list[tuple[int, bool]] = []
+    sent_ok = True
     try:
         for vk, is_ext in resolved:
-            _send_inputs([_make_vk_input(vk, key_up=False, extended=is_ext)])
+            if _send_inputs([_make_vk_input(vk, key_up=False, extended=is_ext)]) == 0:
+                sent_ok = False
             pressed.append((vk, is_ext))
             time.sleep(0.012)
         if hold_seconds > 0:
             time.sleep(hold_seconds)
     finally:
         for vk, is_ext in reversed(pressed):
-            _send_inputs([_make_vk_input(vk, key_up=True, extended=is_ext)])
+            if _send_inputs([_make_vk_input(vk, key_up=True, extended=is_ext)]) == 0:
+                sent_ok = False
             time.sleep(0.008)
+    return sent_ok
 
 
 _WINUI3_SLOW_PROCS: frozenset[str] = frozenset(
@@ -928,9 +1015,15 @@ def _release_stuck_modifiers_before_typing() -> None:
         time.sleep(0.01)
 
 
+def _is_unmocked_win32_in_pytest() -> bool:
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    return isinstance(_user32, ctypes.WinDLL) and hasattr(getattr(_user32, "CountClipboardFormats", None), "argtypes")
+
+
 def _clipboard_text_only_safe() -> bool:
     """Return True when clipboard is empty or holds text only (preserves user images/files)."""
-    if sys.platform != "win32" or _user32 is None or os.environ.get("PYTEST_CURRENT_TEST"):
+    if sys.platform != "win32" or _user32 is None or _is_unmocked_win32_in_pytest():
         return False
     try:
         cnt = int(_user32.CountClipboardFormats())
@@ -945,9 +1038,31 @@ def _clipboard_text_only_safe() -> bool:
             for fmt in (CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT, CF_LOCALE)
             if _user32.IsClipboardFormatAvailable(fmt)
         )
-        return _user32.IsClipboardFormatAvailable(CF_UNICODETEXT) and cnt <= text_cnt + 1
+        return bool(_user32.IsClipboardFormatAvailable(CF_UNICODETEXT)) and cnt <= text_cnt + 1
     except Exception:
         return False
+
+
+def _norm_clipboard_text(val: str | None) -> str:
+    return str(val or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _clear_clipboard() -> bool:
+    if sys.platform != "win32" or _user32 is None:
+        return False
+    for attempt in range(4):
+        try:
+            if _user32.OpenClipboard(0):
+                try:
+                    _user32.EmptyClipboard()
+                    return True
+                finally:
+                    _user32.CloseClipboard()
+        except Exception:
+            pass
+        if attempt < 3:
+            time.sleep(0.02)
+    return False
 
 
 def _send_unicode_segment(
@@ -967,7 +1082,6 @@ def _send_unicode_segment(
         if (
             expected_hwnd
             and _user32 is not None
-            and not os.environ.get("PYTEST_CURRENT_TEST")
             and int(_user32.GetForegroundWindow() or 0) != expected_hwnd
         ):
             return False, "Target window focus changed during typing"
@@ -987,46 +1101,60 @@ def _send_unicode_segment(
                 )
             ),
         )
-        _send_inputs([down_inp])
-        _send_inputs([up_inp])
+        if _send_inputs([down_inp]) == 0 or _send_inputs([up_inp]) == 0:
+            return False, "Input blocked by Windows privilege boundary (UIPI) or system focus protection."
         if per_char_delay > 0:
             time.sleep(per_char_delay)
     return True, ""
 
 
 def _paste_preserving_clipboard(text: str, *, expected_hwnd: int = 0) -> bool:
-    """OpenSky paste.js pattern: save clipboard, write text, verify readback & HWND, Ctrl+V, restore."""
+    """OpenSky paste.js pattern: save clipboard, write text, verify readback & HWND, Ctrl+V, restore/clear."""
+    was_empty = False
     old_clip: str | None = None
     try:
-        old_clip = pyperclip.paste()
+        if _user32 is not None and int(_user32.CountClipboardFormats()) == 0:
+            was_empty = True
+        else:
+            old_clip = pyperclip.paste()
     except Exception:
         old_clip = None
 
+    norm_target = _norm_clipboard_text(text)
     try:
         pyperclip.copy(text)
         time.sleep(0.035)
-        if pyperclip.paste() != text:
+        if _norm_clipboard_text(pyperclip.paste()) != norm_target:
             return False
         if (
             expected_hwnd
             and _user32 is not None
-            and not os.environ.get("PYTEST_CURRENT_TEST")
             and int(_user32.GetForegroundWindow() or 0) != expected_hwnd
         ):
             return False
-        send_hotkey(["ctrl", "v"], hold_seconds=0.025)
+        if send_hotkey(["ctrl", "v"], hold_seconds=0.025) is False:
+            return False
         time.sleep(0.10)
         return True
     except Exception as exc:
         logger.debug("Clipboard paste fallback failed: %s", exc)
         return False
     finally:
-        if old_clip is not None:
-            try:
-                if pyperclip.paste() == text:
-                    pyperclip.copy(old_clip)
-            except Exception:
-                pass
+        try:
+            cur_clip = _norm_clipboard_text(pyperclip.paste())
+        except Exception:
+            cur_clip = None
+        if cur_clip == norm_target:
+            if was_empty:
+                _clear_clipboard()
+            elif old_clip is not None:
+                for attempt in range(4):
+                    try:
+                        pyperclip.copy(old_clip)
+                        break
+                    except Exception:
+                        if attempt < 3:
+                            time.sleep(0.02)
 
 
 def send_unicode_text(
@@ -1045,7 +1173,9 @@ def send_unicode_text(
         expected_hwnd = int(_user32.GetForegroundWindow() or 0) if (_user32 is not None and not os.environ.get("PYTEST_CURRENT_TEST")) else 0
 
     def interrupted():
-        return (abort_flag and abort_flag.is_set()) or (expected_hwnd and _user32.GetForegroundWindow() != expected_hwnd)
+        return (abort_flag and abort_flag.is_set()) or (
+            expected_hwnd and _user32 is not None and int(_user32.GetForegroundWindow() or 0) != expected_hwnd
+        )
 
     if interrupted():
         return {"typed": False, "warning": "Input interrupted before typing"}
@@ -1065,8 +1195,7 @@ def send_unicode_text(
         fg = get_foreground_window_info()
         proc = str(fg.get("process_name") or "").lower()
         can_verified_paste = (
-            (len(normalized) > 280 and "\n" in normalized)
-            or (len(normalized) >= 24 and proc not in _TERMINAL_PROCS and _clipboard_text_only_safe())
+            len(normalized) >= 24 and proc not in _TERMINAL_PROCS and _clipboard_text_only_safe()
         )
         if can_verified_paste and _paste_preserving_clipboard(normalized, expected_hwnd=expected_hwnd):
             method = "clipboard_paste_preserved"
@@ -1093,7 +1222,7 @@ def send_unicode_text(
         time.sleep(0.025)
         if abort_flag is not None and abort_flag.is_set():
             focus_warning = "Aborted before submission"
-        elif expected_hwnd and _user32.GetForegroundWindow() != expected_hwnd:
+        elif expected_hwnd and _user32 is not None and int(_user32.GetForegroundWindow() or 0) != expected_hwnd:
             focus_warning = "Focus changed before submission"
         else:
             press_key("enter")
@@ -1196,7 +1325,7 @@ def window_show_command(action: str, hwnd: int = 0) -> dict[str, Any]:
             _user32.BringWindowToTop(target_hwnd)
             if not _user32.SetForegroundWindow(target_hwnd):
                 # Fallback benign ALT pulse unlocks Windows SetForegroundWindow restriction cleanly
-                _send_inputs([_kb_input(VK_MENU), _kb_input(VK_MENU, keyup=True)])
+                _send_inputs([_make_vk_input(VK_MENU, key_up=False), _make_vk_input(VK_MENU, key_up=True)])
                 _user32.BringWindowToTop(target_hwnd)
                 _user32.SetForegroundWindow(target_hwnd)
         finally:
@@ -1205,6 +1334,37 @@ def window_show_command(action: str, hwnd: int = 0) -> dict[str, Any]:
     else:
         return {"ok": False, "reason": f"unknown window action {act}"}
     return {"ok": True, "action": act, "hwnd": target_hwnd}
+
+
+def restore_foreground_window(hwnd: int, timeout_sec: float = 0.6) -> bool:
+    """Restore (if minimized) and focus target hwnd, polling up to timeout_sec for confirmation."""
+    if sys.platform != "win32" or _user32 is None:
+        return False
+    target_hwnd = int(hwnd or 0)
+    if not target_hwnd:
+        return False
+    try:
+        if hasattr(_user32, "IsWindow") and not _user32.IsWindow(target_hwnd):
+            return False
+    except Exception:
+        return False
+    ensure_thread_dpi()
+    deadline = time.monotonic() + max(0.05, float(timeout_sec))
+    window_show_command("focus", target_hwnd)
+    if int(_user32.GetForegroundWindow() or 0) == target_hwnd:
+        return True
+    retried = False
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        time.sleep(min(0.025, max(0.005, remaining)))
+        if int(_user32.GetForegroundWindow() or 0) == target_hwnd:
+            return True
+        if not retried and remaining <= (float(timeout_sec) * 0.5):
+            retried = True
+            window_show_command("focus", target_hwnd)
+            if int(_user32.GetForegroundWindow() or 0) == target_hwnd:
+                return True
+    return int(_user32.GetForegroundWindow() or 0) == target_hwnd
 
 
 def resize_active_window(

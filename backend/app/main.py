@@ -14,6 +14,8 @@ from app.api.skydive import router as skydive_router
 from app.config import PROJECT_ROOT, settings
 from app.db.database import init_db
 from app.services.camera_rps import release_webcam_sync
+import os
+from app.services import skydive_alarms, skydive_grounding
 from app.services.skydive_engine import (
     abort_all_active_sessions,
     overlay_controller,
@@ -32,8 +34,12 @@ async def lifespan(_app: FastAPI):
     pairing.clear()
     init_db()
     reconcile_interrupted_skydive_sessions()
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        skydive_alarms.start_alarm_scheduler()
+        skydive_grounding.warm_rapidocr_async()
     logger.info("Windows Skydive backend ready.")
     yield
+    skydive_alarms.stop_alarm_scheduler()
     abort_all_active_sessions("Server shutting down")
     overlay_controller.shutdown()
     release_webcam_sync()
@@ -43,7 +49,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="Windows Skydive API",
     description="Open-Source Windows Desktop Autopilot with Live Voice, Rapid App Packs, Zero-Cheat Camera RPS & SHA-256 Merkle Flight Receipts.",
-    version="1.1.0",
+    version="1.2.0",
     lifespan=lifespan,
 )
 

@@ -139,6 +139,7 @@ _UIA_PROP_NAME = 30005
 _UIA_PROP_HAS_FOCUS = 30008
 _UIA_PROP_IS_ENABLED = 30010
 _UIA_PROP_AUTOMATION_ID = 30011
+_UIA_PROP_IS_PASSWORD = 30019
 _UIA_PROP_IS_OFFSCREEN = 30022
 
 
@@ -727,9 +728,59 @@ def _build_quick_catalog() -> dict[str, Any]:
     return snap
 
 
+_CATALOG_DISK_FILE = Path(__file__).resolve().parent.parent.parent / "data" / "app_catalog_cache.json"
+_DISK_CATALOG_MAX_AGE_SEC = 3600.0
+
+
+def _load_catalog_from_disk() -> tuple[dict[str, Any] | None, bool]:
+    """Load persisted app catalog (<5ms instead of ~7s Get-StartApps). Returns (catalog, is_fresh)."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None, False
+    try:
+        if not _CATALOG_DISK_FILE.exists():
+            return None, False
+        age = time.time() - _CATALOG_DISK_FILE.stat().st_mtime
+        data = json.loads(_CATALOG_DISK_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("apps"), list) and data.get("count", 0) > 10:
+            return data, age < _DISK_CATALOG_MAX_AGE_SEC
+    except Exception:
+        pass
+    return None, False
+
+
+def _save_catalog_to_disk(catalog: dict[str, Any]) -> None:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        _CATALOG_DISK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _CATALOG_DISK_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(catalog), encoding="utf-8")
+        tmp.replace(_CATALOG_DISK_FILE)
+    except Exception:
+        pass
+
+
 def get_installed_app_catalog(force_refresh: bool = False) -> dict[str, Any]:
-    """Return cached Windows app, taskbar, desktop, folder, and StartApps catalog (120s TTL)."""
+    """Return cached Windows app catalog (instant disk cache <5ms; async refresh when stale)."""
     global _catalog_cache, _catalog_cached_at_mono, _catalog_inflight_event
+
+    if not force_refresh:
+        with _catalog_lock:
+            now = time.monotonic()
+            if _catalog_cache is not None and (now - _catalog_cached_at_mono) < _CATALOG_TTL_SEC:
+                return _catalog_cache
+        disk_cat, disk_fresh = _load_catalog_from_disk()
+        if disk_cat is not None:
+            with _catalog_lock:
+                _catalog_cache = disk_cat
+                _catalog_cached_at_mono = time.monotonic()
+            if not disk_fresh:
+                threading.Thread(
+                    target=lambda: get_installed_app_catalog(force_refresh=True),
+                    name="skydive-catalog-bg-refresh",
+                    daemon=True,
+                ).start()
+            return disk_cat
 
     while True:
         inflight_to_wait: threading.Event | None = None
@@ -768,6 +819,7 @@ def get_installed_app_catalog(force_refresh: bool = False) -> dict[str, Any]:
             with _catalog_lock:
                 _catalog_cache = built
                 _catalog_cached_at_mono = time.monotonic()
+            _save_catalog_to_disk(built)
             return built
         finally:
             with _catalog_lock:
@@ -1073,6 +1125,7 @@ def _build_uia_condition_and_cache(uia: ctypes.c_void_p, browser_links: bool = F
         _UIA_PROP_HAS_FOCUS,
         _UIA_PROP_IS_ENABLED,
         _UIA_PROP_AUTOMATION_ID,
+        _UIA_PROP_IS_PASSWORD,
         _UIA_PROP_IS_OFFSCREEN,
     ):
         add_prop(cr, pid)
@@ -1186,20 +1239,36 @@ def _extract_cached_element(
     x2 = max(x1, _norm_coord(rc.right, screen_w))
     y2 = max(y1, _norm_coord(rc.bottom, screen_h))
 
+    is_password = False
+    password = _VARIANT()
+    get_cached = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(_VARIANT))(ev[12])
+    try:
+        if get_cached(el, _UIA_PROP_IS_PASSWORD, ctypes.byref(password)) == 0 and password.vt == 11:
+            is_password = bool(password.val)
+        else:
+            ctypes.windll.oleaut32.VariantClear(ctypes.byref(password))
+            get_current = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(_VARIANT))(ev[10])
+            if get_current(el, _UIA_PROP_IS_PASSWORD, ctypes.byref(password)) == 0 and password.vt == 11:
+                is_password = bool(password.val)
+    except Exception:
+        is_password = False
+    finally:
+        ctypes.windll.oleaut32.VariantClear(ctypes.byref(password))
+
     extra = {}
-    if action_fields and ctrl_label in ("edit", "combobox") and re.match(
+    if not is_password and action_fields and ctrl_label in ("edit", "combobox") and re.match(
         r"^(?:type a message\b|message$|add a (?:public )?comment|comment$|contenteditable-root$|address (?:bar|and search bar))",
         name or auto_id, re.I
     ):
         # UIA_CurrentIsPassword must explicitly be false before reading a field.
-        password = _VARIANT()
+        password_chk = _VARIANT()
         current = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int,
                                      ctypes.POINTER(_VARIANT))(ev[10])
         try:
-            if current(el, 30019, ctypes.byref(password)) == 0 and password.vt == 11 and not password.val:
+            if current(el, _UIA_PROP_IS_PASSWORD, ctypes.byref(password_chk)) == 0 and password_chk.vt == 11 and not password_chk.val:
                 extra["value"] = _editor_text(el_ptr)
         finally:
-            ctypes.windll.oleaut32.VariantClear(ctypes.byref(password))
+            ctypes.windll.oleaut32.VariantClear(ctypes.byref(password_chk))
     return {
         **extra,
         "name": name or (auto_id or "Text input"),
@@ -1211,6 +1280,7 @@ def _extract_cached_element(
         "focused": bool(force_focused or kf.value),
         "enabled": True,
         "editable": is_editable,
+        "is_password": is_password,
         "automation_id": auto_id,
     }
 
@@ -1546,6 +1616,7 @@ def _scan_hwnd_uia(
     max_scan: int = 80,
     browser_links: bool = False,
     action_fields: bool = False,
+    include_focused: bool = True,
 ) -> list[dict[str, Any]]:
     if not hwnd:
         return []
@@ -1573,7 +1644,7 @@ def _scan_hwnd_uia(
             uv = _vtbl(uia.value)
 
             # Capture current focused element first if scanning foreground
-            if source == "foreground" and not browser_links:
+            if source == "foreground" and not browser_links and include_focused:
                 focused_el = ctypes.c_void_p()
                 get_focused_bc = ctypes.WINFUNCTYPE(
                     ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
@@ -1672,20 +1743,23 @@ def _visible_renderer(hwnd: int) -> int:
 
 
 def _collect_uia_controls_worker(max_items: int, outer_deadline: float, browser_links: bool = False,
-                                 action_fields: bool = False, foreground_only: bool = False) -> list[dict[str, Any]]:
+                                 action_fields: bool = False, foreground_only: bool = False,
+                                 target_hwnd: int = 0) -> list[dict[str, Any]]:
     _ensure_dpi_awareness()
     screen_w, screen_h = _get_screen_metrics()
     user32 = ctypes.windll.user32
-    fg_hwnd = int(user32.GetForegroundWindow() or 0)
+    real_fg_hwnd = int(user32.GetForegroundWindow() or 0)
+    fg_hwnd = int(target_hwnd or 0) or real_fg_hwnd
+    include_focused = not target_hwnd or (fg_hwnd == real_fg_hwnd)
     if action_fields:
-        return _scan_hwnd_uia(fg_hwnd, "foreground", screen_w, screen_h, max_scan=2400, action_fields=True)[:max_items]
+        return _scan_hwnd_uia(fg_hwnd, "foreground", screen_w, screen_h, max_scan=2400, action_fields=True, include_focused=include_focused)[:max_items]
     if browser_links or foreground_only:
         renderer = _visible_renderer(fg_hwnd)
         items = _scan_hwnd_uia(renderer or fg_hwnd, "foreground", screen_w, screen_h,
-                               max_scan=2400, browser_links=browser_links)
+                               max_scan=2400, browser_links=browser_links, include_focused=include_focused)
         if renderer and not items and time.monotonic() < outer_deadline:
             items = _scan_hwnd_uia(fg_hwnd, "foreground", screen_w, screen_h,
-                                   max_scan=2400, browser_links=browser_links)
+                                   max_scan=2400, browser_links=browser_links, include_focused=include_focused)
         return items[:max_items]
     tray_hwnd = int(user32.FindWindowW("Shell_TrayWnd", None) or 0)
 
@@ -1697,7 +1771,7 @@ def _collect_uia_controls_worker(max_items: int, outer_deadline: float, browser_
     def _run_fg() -> None:
         nonlocal fg_items
         try:
-            fg_items = _scan_hwnd_uia(fg_hwnd, "foreground", screen_w, screen_h, max_scan=2400)
+            fg_items = _scan_hwnd_uia(fg_hwnd, "foreground", screen_w, screen_h, max_scan=2400, include_focused=include_focused)
         except Exception:
             fg_items = []
         finally:
@@ -1776,7 +1850,8 @@ def _collect_uia_controls_worker(max_items: int, outer_deadline: float, browser_
 
 
 def capture_uia_controls_sync(max_items: int = 24, timeout_sec: float = 1.3, *, browser_links: bool = False,
-                              action_fields: bool = False, foreground_only: bool = False) -> list[dict[str, Any]]:
+                              action_fields: bool = False, foreground_only: bool = False,
+                              target_hwnd: int = 0) -> list[dict[str, Any]]:
     """Bounded UIA snapshot of foreground editable/clickable controls and Shell_TrayWnd taskbar buttons."""
     if os.name != "nt" or max_items <= 0 or timeout_sec <= 0:
         return []
@@ -1789,7 +1864,7 @@ def capture_uia_controls_sync(max_items: int = 24, timeout_sec: float = 1.3, *, 
         try:
             res = _collect_uia_controls_worker(max_items=max_items, outer_deadline=outer_deadline,
                                                browser_links=browser_links, action_fields=action_fields,
-                                               foreground_only=foreground_only)
+                                               foreground_only=foreground_only, target_hwnd=target_hwnd)
             result_box.append(res)
         except Exception as exc:
             logger.debug("UIA snapshot worker failed: %s", exc)

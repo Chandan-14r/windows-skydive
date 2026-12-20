@@ -1,37 +1,75 @@
 const sites = new Map(Object.entries({
-  youtube:"www.youtube.com", gmail:"mail.google.com", "google maps":"maps.google.com",
-  google:"www.google.com", github:"github.com", instagram:"www.instagram.com",
+  youtube:"www.youtube.com", "youtube music":"music.youtube.com", "youtube studio":"studio.youtube.com",
+  gmail:"mail.google.com", "google maps":"maps.google.com", "google translate":"translate.google.com",
+  "google calendar":"calendar.google.com", "google meet":"meet.google.com", "google sheets":"sheets.google.com",
+  "google photos":"photos.google.com", "google news":"news.google.com", "google colab":"colab.research.google.com",
+  google:"www.google.com", github:"github.com", gitlab:"gitlab.com", instagram:"www.instagram.com",
   whatsapp:"web.whatsapp.com", "whatsapp beta":"web.whatsapp.com", discord:"discord.com/app",
   spotify:"open.spotify.com", reddit:"www.reddit.com", x:"x.com", twitter:"x.com",
-  linkedin:"www.linkedin.com", chatgpt:"chatgpt.com", netflix:"www.netflix.com",
+  linkedin:"www.linkedin.com", chatgpt:"chatgpt.com", claude:"claude.ai", gemini:"gemini.google.com",
+  perplexity:"www.perplexity.ai", deepseek:"chat.deepseek.com", netflix:"www.netflix.com",
   "google drive":"drive.google.com", "google docs":"docs.google.com", facebook:"www.facebook.com",
-  "vs code":"vscode.dev", teams:"teams.microsoft.com", outlook:"outlook.live.com", wikipedia:"www.wikipedia.org",
+  "vs code":"vscode.dev", teams:"teams.microsoft.com", outlook:"outlook.live.com",
+  wikipedia:"www.wikipedia.org", notion:"www.notion.so", figma:"www.figma.com", canva:"www.canva.com",
+  stackoverflow:"stackoverflow.com", "stack overflow":"stackoverflow.com",
+  amazon:"www.amazon.in", flipkart:"www.flipkart.com", huggingface:"huggingface.co", vercel:"vercel.com",
   "my github repositories":"github.com/repos", "my github repos":"github.com/repos",
 }));
+
+const searchBases: Record<string, string> = {
+  youtube: "https://www.youtube.com/results?search_query=",
+  github: "https://github.com/search?type=repositories&q=",
+  "google maps": "https://www.google.com/maps/search/?api=1&query=",
+  google: "https://www.google.com/search?q=",
+  reddit: "https://www.reddit.com/search/?q=",
+  stackoverflow: "https://stackoverflow.com/search?q=",
+  "stack overflow": "https://stackoverflow.com/search?q=",
+  wikipedia: "https://en.wikipedia.org/w/index.php?search=",
+  amazon: "https://www.amazon.in/s?k=",
+  bing: "https://www.bing.com/search?q=",
+  duckduckgo: "https://duckduckgo.com/?q=",
+};
+
 export function webAction(input: string) {
-  const text = input.trim().replace(/^(?:(?:hey )?skydive[, ]+)?(?:(?:can|could|would) you )?(?:please )?/i,"").replace(/[.!?]$/, "");
-  const name = text.toLowerCase().replace(/^(open|go to|launch|visit|start) /,"").replace(/\bgit hub\b/,"github").replace(/^you tube$/,"youtube");
+  const text = input
+    .trim()
+    .replace(/^(?:(?:hey )?skydive[, ]+)?(?:(?:can|could|would) you )?(?:please )?/i, "")
+    .replace(/[.!?]$/, "");
+  const name = text
+    .toLowerCase()
+    .replace(/^(open|go to|launch|visit|start) /, "")
+    .replace(/\bgit hub\b/, "github")
+    .replace(/\byou tube\b/, "youtube")
+    .replace(/\s+(?:website|site|web)$/i, "");
   const host = sites.get(name);
-  if (host) return {url:"https://" + host, reply:"Open " + name + " in a new tab."};
-  const search = /^(?:open (?:microsoft edge|chrome) and )?(?:search|find|look up)(?: (?:on )?(youtube|google|github|google maps))?(?: for)? (.+?)(?: on (youtube|google maps|google|github))?$/i.exec(text);
+  if (host) return { url: "https://" + host, reply: "Open " + name + " in a new tab." };
+
+  const engineNames = "youtube|google maps|google|github|reddit|stack ?overflow|wikipedia|amazon|bing|duckduckgo";
+  const search = new RegExp(
+    `^(?:open (?:microsoft edge|chrome|edge) and )?(?:search|find|look up)(?: (?:on |in )?(${engineNames}))?(?: for)? (.+?)(?: (?:on|in) (${engineNames}))?$`,
+    "i",
+  ).exec(text);
   if (search) {
-    const engine = (search[1] || search[3] || "Google").toLowerCase();
-    const base = engine === "youtube" ? "https://www.youtube.com/results?search_query=" :
-      engine === "github" ? "https://github.com/search?q=" :
-      engine === "google maps" ? "https://www.google.com/maps/search/?api=1&query=" : "https://www.google.com/search?q=";
-    return {url:base + encodeURIComponent(search[2]), reply:"Search " + engine + " for “" + search[2] + "” in a new tab."};
+    const rawEngine = (search[1] || search[3] || "google").toLowerCase().replace("stackoverflow", "stackoverflow");
+    const engine = rawEngine === "stack overflow" ? "stack overflow" : rawEngine;
+    const base = searchBases[engine] || searchBases.google;
+    return {
+      url: base + encodeURIComponent(search[2].trim()),
+      reply: "Search " + engine + " for “" + search[2].trim() + "” in a new tab.",
+    };
   }
-  if (/^(?:what(?:'s| is) (?:the )?)?(?:time|date)(?: is it| today)?$/i.test(text)) return {reply:new Date().toLocaleString()};
-  const math = /^(?:(?:calculate|what is) )?(-?\d+(?:\.\d+)?)\s*([+*/x×-])\s*(-?\d+(?:\.\d+)?)$/i.exec(text);
+  if (/^(?:what(?:'s| is) (?:the )?)?(?:time|date)(?: is it| today)?$/i.test(text))
+    return { reply: new Date().toLocaleString() };
+  const math = /^(?:(?:calculate|what is|compute) )?(-?\d+(?:\.\d+)?)\s*([+*/x×÷-])\s*(-?\d+(?:\.\d+)?)$/i.exec(text);
   if (math) {
-    const a=Number(math[1]), b=Number(math[3]), op=math[2];
-    const result=op==="+"?a+b:op==="-"?a-b:op==="/"?a/b:a*b;
-    return {reply:Number.isFinite(result)?String(Number(result.toPrecision(12))):"I can’t calculate that value."};
+    const a = Number(math[1]), b = Number(math[3]), op = math[2];
+    const result = op === "+" ? a + b : op === "-" ? a - b : op === "/" || op === "÷" ? a / b : a * b;
+    return { reply: Number.isFinite(result) ? String(Number(result.toPrecision(12))) : "I can’t calculate that value." };
   }
   if (/^(hello|hey|hi|help|what can you do)$/i.test(text))
-    return {reply:"Try “Open Gmail”, “Search YouTube for jazz” or “Calculate 256 × 16”. Connect your PC for Windows commands."};
-  if (/^(show |open )?app packs$/i.test(text)) return {packs:true, reply:"Browse commands in App Packs."};
-  if (/^(open|run|close|play|switch|show|scroll|click|take|mute|toggle|reopen|call|message|send|next|previous|turn|maximize|launch|start)\b/i.test(text))
-    return {desktop:true,reply:"This needs the Windows app. Connect your PC, then review and run the command."};
-  return {reply:"I didn’t recognize that. Try “Search Google for …” or open Help for examples."};
+    return { reply: "Try “Open Gmail”, “Search YouTube for jazz”, “Search Reddit for Windows tips” or “Calculate 256 × 16”. Connect your PC for Windows commands." };
+  if (/^(show |open )?app packs$/i.test(text)) return { packs: true, reply: "Browse commands in App Packs." };
+  if (/^(open|run|close|play|switch|show|scroll|click|take|mute|toggle|reopen|call|message|send|next|previous|turn|maximize|minimize|launch|start)\b/i.test(text))
+    return { desktop: true, reply: "This needs the Windows app. Connect your PC, then review and run the command." };
+  return { reply: "I didn’t recognize that. Try “Search Google for …” or open Help for examples." };
 }

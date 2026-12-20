@@ -156,7 +156,7 @@ export function getSpeechRecognitionCtor(): (new () => SpeechRecognitionInstance
 }
 
 /** Dictation only edits a draft. It never enters the live command dispatcher. */
-export function useCommandDictation(enabled: boolean, draft: string, write: (text: string) => void) {
+export function useCommandDictation(enabled: boolean, draft: string, write: (text: string) => void, lang?: string) {
   const recognizer = useRef<SpeechRecognitionInstance | null>(null);
   const [dictating, setDictating] = useState(false);
   const [notice, setNotice] = useState("");
@@ -185,7 +185,7 @@ export function useCommandDictation(enabled: boolean, draft: string, write: (tex
     try {
       const rec = new Ctor();
       recognizer.current = rec;
-      rec.lang = navigator.language || "en-US";
+      rec.lang = lang && lang !== "auto" ? lang : (navigator.language || "en-IN");
       rec.continuous = false;
       rec.interimResults = true;
       rec.onresult = (event) => {
@@ -383,6 +383,17 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [speaking, setSpeaking] = useState(false);
+  const [voiceLang, setVoiceLangState] = useState<string>(() => {
+    try { return localStorage.getItem("skydive.voiceLang") || "en-IN"; }
+    catch { return "en-IN"; }
+  });
+  const voiceLangRef = useRef(voiceLang);
+  voiceLangRef.current = voiceLang;
+  const setVoiceLang = useCallback((next: string) => {
+    voiceLangRef.current = next;
+    setVoiceLangState(next);
+    try { localStorage.setItem("skydive.voiceLang", next); } catch { /* session only */ }
+  }, []);
   const [spokenReplies, setSpokenReplies] = useState(() => {
     try { return localStorage.getItem("skydive.spokenReplies") === "on"; }
     catch { return false; }
@@ -609,9 +620,13 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
           mode,
           max_steps: 8,
           speed_tier: speedTierRef.current,
-          verify_against_vault: true,
+          verify_against_vault: false,
           require_safety_confirmations: true,
-          notify_whatsapp: true,
+          confirm_whatsapp: (() => {
+            try { return localStorage.getItem("skydive.confirmWhatsApp") === "on"; }
+            catch { return false; }
+          })(),
+          notify_whatsapp: false,
           show_overlay: true,
           auto_minimize_browser: false,
         });
@@ -693,7 +708,7 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
 
       try {
         const rec = new Ctor();
-        rec.lang = "en-US";
+        rec.lang = voiceLangRef.current === "auto" ? (navigator.language || "en-IN") : voiceLangRef.current;
         rec.continuous = true;
         rec.interimResults = true;
         recRef.current = rec;
@@ -1218,6 +1233,8 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
     speaking,
     spokenReplies,
     toggleReplies,
+    voiceLang,
+    setVoiceLang,
     transportMode,
     statusMessage,
     busyMessage,

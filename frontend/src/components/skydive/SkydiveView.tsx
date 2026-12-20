@@ -46,6 +46,7 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  Terminal,
   Volume2,
   VolumeX,
   XCircle,
@@ -68,6 +69,7 @@ import type {
 import { ApiKeySetupModal } from "./ApiKeySetupModal";
 import { AppPacksDrawer } from "./AppPacksDrawer";
 import { CameraRpsArena } from "./CameraRpsArena";
+import { CommandOverlay } from "./CommandOverlay";
 
 interface SkydiveViewProps {
   user?: UserProfile | null;
@@ -75,10 +77,10 @@ interface SkydiveViewProps {
 }
 
 const STAGE_SHORTCUTS: Array<{ label: string; goal: string }> = [
+  { label: "Alarm 7 AM", goal: "Schedule an alarm for 7 am" },
   { label: "Calculator", goal: "Open Windows Calculator and compute 256 * 16 cleanly, then stop." },
   { label: "Screenshot", goal: "Take screenshot" },
-  { label: "Fullscreen Video", goal: "Maximize the YouTube video" },
-  { label: "WhatsApp Draft", goal: "Open WhatsApp Beta and open chat with Mom and send hello" },
+  { label: "Battery", goal: "Check battery status" },
 ];
 
 const PHASE_BADGE: Record<string, string> = {
@@ -126,6 +128,14 @@ export function SkydiveView(_props: SkydiveViewProps) {
   const [maxSteps, setMaxSteps] = useState(8);
   const [verifyVault, setVerifyVault] = useState(false);
   const [strictSafety, setStrictSafety] = useState(true);
+  const [confirmWhatsApp, setConfirmWhatsApp] = useState(() => {
+    try { return localStorage.getItem("skydive.confirmWhatsApp") === "on"; }
+    catch { return false; }
+  });
+  const toggleConfirmWhatsApp = (next: boolean) => {
+    setConfirmWhatsApp(next);
+    try { localStorage.setItem("skydive.confirmWhatsApp", next ? "on" : "off"); } catch { /* session only */ }
+  };
   const [showOverlay, setShowOverlay] = useState(true);
   const [autoMinimizeBrowser, setAutoMinimizeBrowser] = useState(false);
   const [liveFeedOn, setLiveFeedOn] = useState(false);
@@ -150,6 +160,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [cameraRpsOpen, setCameraRpsOpen] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
+  const [overlayOpen, setOverlayOpen] = useState(false);
 
   const eventSourceRef = useRef<ReturnType<typeof sessionEvents> | null>(null);
 
@@ -339,6 +350,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
         speed_tier: speedTier,
         verify_against_vault: verifyVault,
         require_safety_confirmations: strictSafety,
+        confirm_whatsapp: hosted ? true : confirmWhatsApp,
         notify_whatsapp: false,
         show_overlay: showOverlay,
         auto_minimize_browser: autoMinimizeBrowser,
@@ -443,18 +455,27 @@ export function SkydiveView(_props: SkydiveViewProps) {
     setRailTab("steps");
   };
   const [tab, setTab] = useState<"Voice Assistant" | "Type Command" | "Quick Actions">("Voice Assistant");
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    try { return localStorage.getItem("skydive.theme") === "light" ? "light" : "dark"; }
+    catch { return "dark"; }
+  });
+  const toggleTheme = () => {
+    const next = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    try { localStorage.setItem("skydive.theme", next); } catch { /* session only */ }
+  };
   const [panel, setPanel] = useState("");
   const [snapshot, setSnapshot] = useState(false);
   const [previewError, setPreviewError] = useState(false);
   const shell = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (shell.current) shell.current.inert = !!(pendingConfirm || setupOpen || drawerOpen);
-  }, [pendingConfirm, setupOpen, drawerOpen]);
+    if (shell.current) shell.current.inert = !!(pendingConfirm || setupOpen || drawerOpen || overlayOpen);
+  }, [pendingConfirm, setupOpen, drawerOpen, overlayOpen]);
   const dialog = useRef<HTMLDialogElement>(null);
   const voiceOn = liveVoice.connected || liveVoice.connecting;
   const { dictating, notice, toggleDictation } = useCommandDictation(
-    (hosted || tab === "Type Command") && !voiceOn && !panel && !setupOpen && !drawerOpen && !pendingConfirm,
-    activeSession?.goal === goal ? "" : goal, setGoal,
+    (hosted || tab === "Type Command") && !voiceOn && !panel && !setupOpen && !drawerOpen && !pendingConfirm && !overlayOpen,
+    activeSession?.goal === goal ? "" : goal, setGoal, liveVoice.voiceLang,
   );
   const thread = useRef<HTMLDivElement>(null);
   const followThread = useRef(true);
@@ -485,14 +506,34 @@ export function SkydiveView(_props: SkydiveViewProps) {
   };
   useEffect(() => {
     const dismiss = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.code === "Space") {
+        e.preventDefault();
+        setOverlayOpen((prev) => {
+          const next = !prev;
+          if (next && voiceOn) liveVoice.disconnect();
+          if (next) setPanel("");
+          return next;
+        });
+        return;
+      }
       if (e.key === "Escape") {
         setSetupOpen(false);
         setDrawerOpen(false);
+        setOverlayOpen(false);
+      }
+      if ((e.ctrlKey && e.key.toLowerCase() === "k") || (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey)) {
+        const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+        if (tag === "input" || tag === "textarea" || tag === "select") return;
+        e.preventDefault();
+        if (voiceOn) liveVoice.disconnect();
+        setTab("Type Command");
+        setPanel("");
       }
     };
     window.addEventListener("keydown", dismiss);
     return () => window.removeEventListener("keydown", dismiss);
-  }, []);
+  }, [voiceOn, liveVoice]);
   const showDesktopInfo = () => setPanel(connected() ? "Connected PC" : hosted ? "Connect PC" : "Web link");
   const run = (command: string, taskMode: "act" | "guide" = "act") => {
     if (!canRun || !command.trim()) return;
@@ -641,8 +682,26 @@ export function SkydiveView(_props: SkydiveViewProps) {
   useEffect(() => {
     if (thread.current && followThread.current) thread.current.scrollTop = thread.current.scrollHeight;
   }, [message, history]);
+  const lastStepLatencyMs = liveSteps.length ? liveSteps[liveSteps.length - 1]?.latency_ms : null;
+  const updateQuery = useQuery({
+    queryKey: ["skydive-update-check"],
+    queryFn: async () => {
+      const res = await fetch("/api/skydive/update-check");
+      if (!res.ok) return null;
+      return res.json() as Promise<{
+        current_version: string;
+        latest_version: string;
+        update_available: boolean;
+        release_url: string;
+        download_url: string;
+      }>;
+    },
+    enabled: !hosted,
+    staleTime: 30 * 60_000,
+    retry: false,
+  });
   return (
-    <div className="sd">
+    <div className="sd" data-theme={theme}>
       <div ref={shell} className="sd-shell">
         <aside className="sd-side">
           <button className="sd-brand" onClick={() => openPanel("Home")}>
@@ -714,6 +773,19 @@ export function SkydiveView(_props: SkydiveViewProps) {
                 <KeyRound />
                 API Keys
               </button>}
+              <button
+                type="button"
+                onClick={() => {
+                  if (voiceOn) liveVoice.disconnect();
+                  setPanel("");
+                  setOverlayOpen(true);
+                }}
+                title="Open Command & Compose Overlay (Ctrl+Space)"
+                aria-label="Open Command and Compose Overlay"
+              >
+                <Terminal />
+                Overlay <small>Ctrl+Space</small>
+              </button>
               {(busy || voiceOn) && (
                 <button
                   className="sd-stop"
@@ -936,7 +1008,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
                   )}
                 </span>
                 <div>
-                  <small>Execution status</small>
+                  <small>Execution status{typeof lastStepLatencyMs === "number" && lastStepLatencyMs >= 0 ? ` · ${lastStepLatencyMs}ms` : ""}</small>
                   <b role="status">{state}</b>
                 </div>
                 <Activity />
@@ -1015,7 +1087,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
             </section>
           </div>
           <footer>
-            <span>Windows Skydive · {webMode ? "Web mode" : connected() ? "Connected mode" : "v1.1.0"}</span>
+            <span>Windows Skydive · {webMode ? "Web mode" : connected() ? "Connected mode" : "v1.2.0"}</span>
             <button onClick={viewRun}>
               <FileCheck2 />
               {webMode ? "Web history" : "Steps & receipt"}
@@ -1107,13 +1179,38 @@ export function SkydiveView(_props: SkydiveViewProps) {
             </div>
           )}
           {webMode && panel === "Settings" && <>
+            <button className="sd-line w-full" onClick={toggleTheme}>Theme · {theme === "dark" ? "Dark" : "Light"}</button>
+            <label className="sd-line">
+              Speech language{" "}
+              <select value={liveVoice.voiceLang} onChange={(e) => liveVoice.setVoiceLang(e.target.value)}>
+                <option value="en-IN">English (India)</option>
+                <option value="en-US">English (US)</option>
+                <option value="en-GB">English (UK)</option>
+                <option value="auto">Browser default</option>
+              </select>
+            </label>
             <button className="sd-line w-full" onClick={liveVoice.toggleReplies}>Spoken replies · {liveVoice.spokenReplies ? "On" : "Off"}</button>
             <button className="sd-line w-full" onClick={showDesktopInfo}>Connect PC <ChevronRight/></button>
             <p>Web history stays in this tab. Voice input uses your browser’s speech service. Sharing a screen only displays it here.</p>
           </>}
           {!webMode && panel === "Settings" && (
             <>
+              <button className="sd-line w-full" onClick={toggleTheme}>Theme · {theme === "dark" ? "Dark" : "Light"}</button>
+              <label className="sd-line">
+                Speech language{" "}
+                <select value={liveVoice.voiceLang} onChange={(e) => liveVoice.setVoiceLang(e.target.value)}>
+                  <option value="en-IN">English (India)</option>
+                  <option value="en-US">English (US)</option>
+                  <option value="en-GB">English (UK)</option>
+                  <option value="auto">Browser default</option>
+                </select>
+              </label>
               <div className="sd-line">Execution speed {speed}</div>
+              {!hosted && updateQuery.data?.update_available && (
+                <a className="sd-line w-full text-emerald-300" href={updateQuery.data.download_url} target="_blank" rel="noopener noreferrer">
+                  Update available · v{updateQuery.data.latest_version} <ChevronRight />
+                </a>
+              )}
               <label className="sd-line">
                 {hosted ? "Voice preset (desktop only)" : "Assistant voice"}{" "}
                 <select
@@ -1146,6 +1243,12 @@ export function SkydiveView(_props: SkydiveViewProps) {
                     set: setStrictSafety,
                   },
                   {
+                    title: "Confirm WhatsApp Before Sending",
+                    desc: "Off = fast direct send (still verifies exact recipient & message). On = draft and wait for confirmation.",
+                    val: hosted ? true : confirmWhatsApp,
+                    set: toggleConfirmWhatsApp,
+                  },
+                  {
                     title: "Highlight desktop targets",
                     desc: "Draw click-through targeting brackets across live Windows apps.",
                     val: showOverlay,
@@ -1174,7 +1277,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
                     </div>
                     <input
                       type="checkbox"
-                      disabled={hosted && opt.title==="Strict Safety Gate"} checked={opt.val}
+                      disabled={hosted && (opt.title === "Strict Safety Gate" || opt.title === "Confirm WhatsApp Before Sending")} checked={opt.val}
                       onChange={(e) => opt.set(e.target.checked)}
                       className="accent-emerald-500 h-4 w-4 shrink-0"
                     />
@@ -1597,6 +1700,38 @@ export function SkydiveView(_props: SkydiveViewProps) {
         onSaved={() => {
           void queryClient.invalidateQueries({ queryKey: ["skydive-setup"] });
           void queryClient.invalidateQueries({ queryKey: ["skydive-status"] });
+        }}
+      />
+
+      {/* Inline Floating Command & Compose Overlay (Ctrl+Space) */}
+      <CommandOverlay
+        open={overlayOpen}
+        onClose={() => setOverlayOpen(false)}
+        theme={theme}
+        speedTier={speedTier}
+        confirmWhatsApp={confirmWhatsApp}
+        strictSafety={strictSafety}
+        voiceLang={liveVoice.voiceLang}
+        onSessionStarted={(session) => {
+          setActiveSession(session);
+          setActionError(null);
+          setReceiptVerification(null);
+          setLiveSteps([]);
+          setFocusedStep(null);
+          setRailTab("steps");
+          attachEventStream(session.id);
+          void queryClient.invalidateQueries({ queryKey: ["skydive-status"] });
+        }}
+        onWebCommandRun={(cmd, reply) => {
+          setWebHistory((prev) => [{ text: cmd, reply }, ...prev].slice(0, 30));
+        }}
+        onOpenAppPacks={() => {
+          setOverlayOpen(false);
+          setDrawerOpen(true);
+        }}
+        onShowConnect={() => {
+          setOverlayOpen(false);
+          showDesktopInfo();
         }}
       />
     </div>

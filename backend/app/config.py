@@ -2,7 +2,7 @@
 
 from pathlib import Path
 import sys
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,12 +20,21 @@ class Settings(BaseSettings):
         env_file=str(ENV_FILE) if ENV_FILE.exists() else None,
         env_file_encoding="utf-8",
         extra="ignore",
+        populate_by_name=True,
     )
 
     # Core Vision & Live Voice Credentials (all optional if using local Ollama!)
     gemini_api_key: str = ""
     openai_api_key: str = ""
+    openai_base_url: str = ""
+    openai_model: str = ""
     ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = ""
+    ai_provider: str = "auto"
+    overlay_hotkey: str = Field(
+        default="alt+space",
+        validation_alias=AliasChoices("SKYDIVE_OVERLAY_HOTKEY", "OVERLAY_HOTKEY"),
+    )
 
     # Storage & Server
     database_url: str = f"sqlite:///{(BACKEND_DIR / 'data' / 'skydive.db').as_posix()}"

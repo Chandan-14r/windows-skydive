@@ -20,7 +20,15 @@ from sse_starlette.sse import EventSourceResponse
 from app.config import settings
 from app.db.database import get_db
 from app.db.models import SkydiveSession
-from app.services import camera_rps, skydive_app_packs, skydive_browser
+from app.services import (
+    camera_rps,
+    skydive_alarms,
+    skydive_app_packs,
+    skydive_browser,
+    skydive_overlay_bridge,
+    skydive_providers,
+    skydive_writer,
+)
 from app.services.skydive_engine import (
     MODEL_POOLS,
     SKYDIVE_FRAMES_DIR,
@@ -31,6 +39,7 @@ from app.services.skydive_engine import (
     get_pending_whatsapp_draft,
     get_primary_screen_size,
     get_session_runtime,
+    invalidate_ollama_cache,
     is_act_session_running,
     launch_skydive_session,
     overlay_controller,
@@ -61,6 +70,7 @@ class StartSkydiveRequest(BaseModel):
     speed_tier: Literal["fast", "precision", "frontier"] = "fast"
     verify_against_vault: bool = False
     require_safety_confirmations: bool = True
+    confirm_whatsapp: bool = False
     notify_whatsapp: bool = False
     show_overlay: bool = True
     auto_minimize_browser: bool = False
@@ -88,6 +98,54 @@ class SetupKeysRequest(BaseModel):
     gemini_api_key: str | None = None
     openai_api_key: str | None = None
     ollama_base_url: str | None = None
+    openai_base_url: str | None = None
+    openai_model: str | None = None
+    ollama_model: str | None = None
+    ai_provider: str | None = None
+    overlay_hotkey: str | None = None
+    clear_openai_base_url: bool = False
+    clear_openai_model: bool = False
+    clear_ollama_model: bool = False
+
+
+class OverlayShowRequest(BaseModel):
+    target_hwnd: int = 0
+
+
+class OverlayHideRequest(BaseModel):
+    restore_focus: bool = True
+
+
+class OverlayResizeRequest(BaseModel):
+    width: int
+    height: int
+
+
+class ComposeRequest(BaseModel):
+    prompt: str = Field(default="", max_length=6000)
+    instruction: str | None = Field(default="", max_length=2000)
+    mode: Literal["compose", "rewrite", "answer", "summarize"] = "compose"
+    tone: Literal["neutral", "concise", "professional", "friendly"] = "neutral"
+    target_hwnd: int | None = 0
+    target_title: str | None = Field(default="", max_length=300)
+    context_text: str | None = Field(default="", max_length=8000)
+    provider: Literal["auto", "ollama", "openai_compat", "gemini"] = "auto"
+    model: str | None = Field(default="", max_length=200)
+
+
+class WriteAnywhereRequest(BaseModel):
+    text: str = Field(default="", max_length=12000)
+    mode: Literal["cursor", "target_field"] = "cursor"
+    target_hwnd: int | None = 0
+    target_hint: str | None = Field(default="", max_length=200)
+    field_id: str | None = Field(default="", max_length=64)
+    norm_x: float | None = None
+    norm_y: float | None = None
+    clear_before: bool = False
+    press_enter: bool = False
+    hide_overlay_first: bool = True
+    confirm_whatsapp: bool = True
+    require_safety_confirmations: bool = True
 
 
 class AppPackActionPayload(BaseModel):
@@ -156,6 +214,66 @@ async def transcribe_voice(request: Request):
         raise HTTPException(502, "Voice transcription unavailable") from None
 
 
+import time
+import urllib.request
+
+_APP_VERSION = "1.2.0"
+_update_cache: tuple[float, dict] | None = None
+
+
+def _check_github_update_sync() -> dict:
+    """Non-blocking, cached (6h) read-only check against GitHub Releases API."""
+    global _update_cache
+    now = time.monotonic()
+    if _update_cache is not None and (now - _update_cache[0]) < 21600.0:
+        return dict(_update_cache[1])
+    fallback = {
+        "current_version": _APP_VERSION,
+        "latest_version": _APP_VERSION,
+        "update_available": False,
+        "release_url": "https://github.com/Chandan-14r/windows-skydive/releases/latest",
+        "download_url": "https://github.com/Chandan-14r/windows-skydive/releases/latest",
+    }
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/Chandan-14r/windows-skydive/releases/latest",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "Windows-Skydive"},
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tag = str(data.get("tag_name") or "").lstrip("vV").strip()
+        def _ver_tuple(v: str) -> tuple[int, ...]:
+            parts = []
+            for p in v.split("."):
+                digits = "".join(ch for ch in p if ch.isdigit())
+                if digits:
+                    parts.append(int(digits))
+            return tuple(parts) or (0,)
+        update_available = bool(tag and _ver_tuple(tag) > _ver_tuple(_APP_VERSION))
+        asset_url = next(
+            (a.get("browser_download_url") for a in (data.get("assets") or [])
+             if str(a.get("name") or "").endswith(".exe")),
+            data.get("html_url") or fallback["download_url"],
+        )
+        res = {
+            "current_version": _APP_VERSION,
+            "latest_version": tag or _APP_VERSION,
+            "update_available": update_available,
+            "release_url": data.get("html_url") or fallback["release_url"],
+            "download_url": asset_url,
+        }
+        _update_cache = (now, res)
+        return dict(res)
+    except Exception:
+        _update_cache = (now - 21000.0, fallback)
+        return dict(fallback)
+
+
+@router.get("/update-check")
+async def get_update_check():
+    return await asyncio.to_thread(_check_github_update_sync)
+
+
 @router.get("/status")
 async def get_skydive_status():
     w, h = await asyncio.to_thread(get_primary_screen_size)
@@ -163,9 +281,10 @@ async def get_skydive_status():
     indexed_apps_count = await asyncio.to_thread(get_indexed_apps_count_fast)
     gemini_ok = bool(settings.gemini_api_key.strip())
     openai_or_groq_ok = bool(settings.openai_api_key.strip())
+    openai_compat_ok = skydive_providers.is_openai_compat_configured()
     win32_sendinput_ok = bool(os.name == "nt" and getattr(ctypes.windll.user32, "SendInput", None))
     return {
-        "ready": win32_sendinput_ok or gemini_ok or openai_or_groq_ok or bool(ollama_info["models"]),
+        "ready": win32_sendinput_ok or gemini_ok or openai_or_groq_ok or openai_compat_ok or bool(ollama_info["models"]),
         "gemini_configured": gemini_ok,
         "engine_version": "2.6-opensky",
         "opensky_integrated": True,
@@ -181,6 +300,9 @@ async def get_skydive_status():
             "google_genai": bool(importlib.util.find_spec("google.genai")),
         },
         "groq_configured": settings.openai_api_key.strip().startswith("gsk_"),
+        "openai_compat_configured": openai_compat_ok,
+        "ai_provider": (settings.ai_provider or "auto").strip() or "auto",
+        "overlay_hotkey": skydive_overlay_bridge.get_active_hotkey(),
         "live_voice_model": "gemini-4-live",
         "computer_use_models": list(MODEL_POOLS["precision"]),
         "ollama": {k: v for k,v in ollama_info.items() if k != "base_url"},
@@ -195,22 +317,49 @@ async def get_skydive_status():
 @router.get("/setup")
 async def get_skydive_setup():
     ollama_info = await asyncio.to_thread(probe_local_ollama)
+    compat = await asyncio.to_thread(skydive_providers.probe_openai_compat_sync)
     return {
         **skydive_app_packs.get_api_key_setup_status(),
+        "openai_compat": {**compat, "available": bool(compat.get("online"))},
         "ollama": ollama_info,
     }
 
 
 @router.post("/setup/keys")
 async def save_skydive_setup_keys(payload: SetupKeysRequest):
-    updated = await asyncio.to_thread(
-        skydive_app_packs.save_api_keys_to_env,
-        gemini_api_key=payload.gemini_api_key,
-        openai_api_key=payload.openai_api_key,
-        ollama_base_url=payload.ollama_base_url,
-    )
-    ollama_info = await asyncio.to_thread(probe_local_ollama)
-    return {**updated, "ollama": ollama_info}
+    if payload.overlay_hotkey is not None and payload.overlay_hotkey.strip():
+        try:
+            skydive_overlay_bridge.parse_hotkey_spec(payload.overlay_hotkey)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        updated = await asyncio.to_thread(
+            skydive_app_packs.save_api_keys_to_env,
+            gemini_api_key=payload.gemini_api_key,
+            openai_api_key=payload.openai_api_key,
+            ollama_base_url=payload.ollama_base_url,
+            openai_base_url=payload.openai_base_url,
+            openai_model=payload.openai_model,
+            ollama_model=payload.ollama_model,
+            ai_provider=payload.ai_provider,
+            overlay_hotkey=payload.overlay_hotkey,
+            clear_openai_base_url=payload.clear_openai_base_url,
+            clear_openai_model=payload.clear_openai_model,
+            clear_ollama_model=payload.clear_ollama_model,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    skydive_providers.invalidate_provider_cache()
+    invalidate_ollama_cache()
+    if payload.overlay_hotkey is not None and payload.overlay_hotkey.strip():
+        skydive_overlay_bridge.reconfigure_hotkey_if_running(settings.overlay_hotkey)
+    ollama_info = await asyncio.to_thread(probe_local_ollama, force_refresh=True)
+    compat = await asyncio.to_thread(skydive_providers.probe_openai_compat_sync, force=True)
+    return {
+        **updated,
+        "openai_compat": {**compat, "available": bool(compat.get("online"))},
+        "ollama": ollama_info,
+    }
 
 
 @router.get("/app-packs")
@@ -269,8 +418,22 @@ async def stream_desktop_mjpeg(fps: int = Query(default=8, ge=1, le=24)):
     return StreamingResponse(mjpeg_gen(), media_type="multipart/x-mixed-replace; boundary=frame")
 
 
+@router.get("/alarms")
+def list_skydive_alarms():
+    return {"alarms": skydive_alarms.list_alarms(), "recent_fired": skydive_alarms.consume_recent_fired()}
+
+
+@router.delete("/alarms/{alarm_id}")
+def delete_skydive_alarm(alarm_id: str):
+    if not skydive_alarms.cancel_alarm(alarm_id):
+        raise HTTPException(status_code=404, detail="Alarm not found.")
+    return {"deleted": True, "id": alarm_id}
+
+
 @router.post("/sessions")
 async def start_skydive_session(payload: StartSkydiveRequest, request: Request, db: Session = Depends(get_db)):
+    if skydive_overlay_bridge.is_overlay_visible():
+        await asyncio.to_thread(skydive_overlay_bridge.hide_overlay_window, True)
     sess = launch_skydive_session(
         db,
         user=None,
@@ -280,6 +443,7 @@ async def start_skydive_session(payload: StartSkydiveRequest, request: Request, 
         speed_tier=payload.speed_tier,
         verify_against_vault=False,
         require_safety_confirmations=request.scope.get('paired', False) or payload.require_safety_confirmations,
+        confirm_whatsapp=request.scope.get('paired', False) or payload.confirm_whatsapp,
         notify_whatsapp=False,
         show_overlay=payload.show_overlay,
         auto_minimize_browser=payload.auto_minimize_browser,
@@ -406,6 +570,67 @@ async def confirm_or_cancel_whatsapp_draft(payload: WhatsAppDraftConfirmRequest,
 def clear_skydive_overlay():
     overlay_controller.clear_all()
     return {"cleared": True}
+
+
+@router.get("/overlay/context")
+async def get_overlay_context_route(refresh: bool = Query(default=False)):
+    return await asyncio.to_thread(skydive_overlay_bridge.get_overlay_context, refresh)
+
+
+@router.post("/overlay/show")
+async def show_overlay_route(payload: OverlayShowRequest | None = None):
+    target_hwnd = int(payload.target_hwnd or 0) if payload else 0
+    return await asyncio.to_thread(skydive_overlay_bridge.show_overlay_window, target_hwnd)
+
+
+@router.post("/overlay/hide")
+async def hide_overlay_route(payload: OverlayHideRequest | None = None):
+    restore_focus = payload.restore_focus if payload is not None else True
+    return await asyncio.to_thread(skydive_overlay_bridge.hide_overlay_window, restore_focus)
+
+
+@router.post("/overlay/resize")
+async def resize_overlay_route(payload: OverlayResizeRequest):
+    return await asyncio.to_thread(skydive_overlay_bridge.resize_overlay_window, payload.width, payload.height)
+
+
+@router.post("/compose")
+async def compose_text_route(payload: ComposeRequest):
+    return await asyncio.to_thread(
+        skydive_providers.compose_text_sync,
+        payload.prompt,
+        instruction=str(payload.instruction or ""),
+        mode=payload.mode,
+        tone=payload.tone,
+        target_title=str(payload.target_title or ""),
+        context_text=str(payload.context_text or ""),
+        provider=payload.provider,
+        model=str(payload.model or ""),
+    )
+
+
+@router.post("/write")
+async def write_anywhere_route(payload: WriteAnywhereRequest):
+    res = await asyncio.to_thread(
+        skydive_writer.insert_text_anywhere,
+        text=payload.text,
+        mode=payload.mode,
+        target_hwnd=int(payload.target_hwnd or 0),
+        target_hint=str(payload.target_hint or ""),
+        field_id=str(payload.field_id or ""),
+        norm_x=payload.norm_x,
+        norm_y=payload.norm_y,
+        clear_before=payload.clear_before,
+        press_enter=payload.press_enter,
+        hide_overlay_first=payload.hide_overlay_first,
+        confirm_whatsapp=payload.confirm_whatsapp,
+        require_safety_confirmations=payload.require_safety_confirmations,
+    )
+    if res.get("requires_confirmation") and res.get("app") == "whatsapp":
+        res["pending_draft"] = get_pending_whatsapp_draft()
+        if not res.get("reason"):
+            res["reason"] = res.get("summary") or "WhatsApp confirmation required."
+    return res
 
 
 @router.get("/frames/{filename}")

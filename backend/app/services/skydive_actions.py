@@ -98,7 +98,7 @@ def same_name(name, requested):
 
 def possible_viewer(items):
     return any(c.get("control_type") == "button" and re.fullmatch(
-        r"Close(?: (?:media|photo|image|pdf|document|attachment)(?: viewer| preview)?)?|X|×|✕",
+        r"Close(?: (?:media|photo|image|video|pdf|document|attachment)(?: viewer| preview)?)?|X|×|✕",
         c.get("name", ""), re.I) for c in items)
 
 
@@ -108,10 +108,10 @@ def viewer_close(items):
                and c.get("control_type") == "button" and 0 < c.get("norm_x", 0) < 999
                and 0 < c.get("norm_y", 0) < 999]
     labelled = [c for c in buttons if re.fullmatch(
-        r"close (?:media|photo|image|pdf|document|attachment)(?: viewer| preview)?", c["name"], re.I)]
+        r"close (?:media|photo|image|video|pdf|document|attachment)(?: viewer| preview)?", c["name"], re.I)]
     if labelled:
         return labelled[0] if len(labelled) == 1 else None
-    if not any(re.fullmatch(r"zoom in|zoom out|rotate|download|next page|previous page",
+    if not any(re.fullmatch(r"zoom in|zoom out|rotate|download|next page|previous page|play|pause|mute|unmute",
                             c["name"], re.I) for c in buttons):
         return None
     return unique([c for c in buttons if c.get("in_document")], r"Close|X|×|✕")

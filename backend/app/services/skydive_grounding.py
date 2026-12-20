@@ -7,14 +7,17 @@ Ollama qwen2.5:1.5b) can drive multi-step GUI workflows when Gemini ComputerUse 
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import logging
 import re
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
 from app.services import skydive_opensky, skydive_perception, skydive_win32
@@ -24,6 +27,16 @@ logger = logging.getLogger(__name__)
 _ocr_lock = threading.Lock()
 _ocr_engine: Any = None
 _ocr_unavailable = False
+_ocr_cache_lock = threading.Lock()
+_ocr_result_cache: dict[tuple[str, tuple[int, int, int, int] | None, int], tuple[float, list[dict[str, Any]]]] = {}
+_OCR_CACHE_TTL_SEC = 8.0
+
+
+def warm_rapidocr_async() -> None:
+    """Silently warm RapidOCR ONNX runtime in background so first screen command never stalls."""
+    def _warm() -> None:
+        _get_rapid_ocr()
+    threading.Thread(target=_warm, name="skydive-ocr-warmup", daemon=True).start()
 
 
 def _get_rapid_ocr() -> Any | None:
@@ -54,9 +67,28 @@ def _run_selective_ocr_boxes(
     fg_rect: dict[str, int] | None = None,
     max_boxes: int = 36,
 ) -> list[dict[str, Any]]:
-    """Run RapidOCR cleanly inside foreground window crop (mapped back to global 0-999 space)."""
+    """Run RapidOCR cleanly inside foreground window crop (NumPy + SHA-256 cached, 0-999 space)."""
+    if not image_bytes:
+        return []
+    rect_key = (
+        (
+            int(fg_rect.get("left", 0)),
+            int(fg_rect.get("top", 0)),
+            int(fg_rect.get("right", screen_w)),
+            int(fg_rect.get("bottom", screen_h)),
+        )
+        if fg_rect
+        else None
+    )
+    frame_key = (hashlib.sha256(image_bytes).hexdigest(), rect_key, max_boxes)
+    now_mono = time.monotonic()
+    with _ocr_cache_lock:
+        cached = _ocr_result_cache.get(frame_key)
+        if cached and (now_mono - cached[0]) < _OCR_CACHE_TTL_SEC:
+            return list(cached[1])
+
     ocr = _get_rapid_ocr()
-    if ocr is None or not image_bytes:
+    if ocr is None:
         return []
     try:
         with Image.open(io.BytesIO(image_bytes)) as raw_im:
@@ -85,7 +117,8 @@ def _run_selective_ocr_boxes(
                     Image.Resampling.BILINEAR,
                 )
 
-            result, _ = ocr(im, use_det=True, use_cls=False, use_rec=True)
+            # Passing NumPy ndarray to RapidOCR is ~2.4x faster than passing PIL.Image
+            result, _ = ocr(np.asarray(im), use_det=True, use_cls=False, use_rec=True)
             if not result:
                 return []
 
@@ -114,7 +147,11 @@ def _run_selective_ocr_boxes(
                 )
                 if len(out) >= max_boxes:
                     break
-            return out
+            with _ocr_cache_lock:
+                if len(_ocr_result_cache) > 12:
+                    _ocr_result_cache.clear()
+                _ocr_result_cache[frame_key] = (time.monotonic(), out)
+            return list(out)
     except Exception as exc:
         logger.debug("Selective RapidOCR failed cleanly: %s", exc)
         return []
