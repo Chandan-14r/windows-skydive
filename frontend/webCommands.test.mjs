@@ -58,3 +58,19 @@ test("social posting commands route cleanly", () => {
   assert.ok(webAction("post to reddit about Windows Skydive").url.startsWith("https://www.reddit.com/submit?"));
   assert.ok(webAction("post to reddit, instagram and twitter about launch").social);
 });
+
+test("universal website access supports any valid domain and fallback search", () => {
+  assert.equal(webAction("open Physics Wallah").url, "https://www.pw.live");
+  assert.equal(webAction("open DP DeepSeek").url, "https://chat.deepseek.com");
+  assert.equal(webAction("open linear.app").url, "https://linear.app");
+  assert.equal(webAction("visit example.org").url, "https://example.org");
+  assert.equal(webAction("open github.com.example.net").url, undefined);
+  assert.equal(
+    webAction("open MyCollegePortal website").url,
+    "https://www.google.com/search?q=MyCollegePortal",
+  );
+  assert.equal(
+    webAction("visit RareBrandSite").url,
+    "https://www.google.com/search?q=RareBrandSite",
+  );
+});

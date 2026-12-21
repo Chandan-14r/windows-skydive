@@ -24,6 +24,7 @@ from app.services.skydive_engine import (
     get_pending_whatsapp_draft,
     get_session_runtime,
     launch_skydive_session,
+    overlay_controller,
 )
 
 logger = logging.getLogger(__name__)
@@ -36,35 +37,36 @@ _LIVE_CONNECT_TIMEOUT_SEC = 4.0
 _DEAD_MODEL_COOLDOWN_SEC = 600.0
 
 _SYSTEM_PROMPT = (
-    "You are VERITAS Skydive Voice Pilot — a warm, attentive, interactive voice companion who sees the user's Windows screen live in real time. "
-    "Talk naturally and conversationally: answer questions thoughtfully, stay engaging across multi-turn dialogue, ask a short clarifying question if needed, and confirm desktop actions warmly. "
+    "You are Skydive Voice Pilot — a warm, attentive, interactive voice companion who sees the user's Windows screen live in real time. "
+    "Talk naturally and conversationally: answer questions thoughtfully, stay engaging across multi-turn dialogue, ask a short clarifying question if needed, and keep acknowledgements crisp. "
     "You control Windows & browser operations cleanly via `trigger_skydive_desktop`: "
     "click ANY visible button, menu item, video title, Follow button, X clear icon, or 'Scroll to choose' button directly on screen, "
     "split screen between two apps (e.g. 'split screen with AntiGravity and Microsoft Edge'), maximize/fullscreen video playing ('Maximize the YouTube video'), "
+    "pause/resume video ('Pause the video', 'Pause it'), close the active video tab ('Close the video'), "
     "delete ONLY selected text ('Delete the selected text' — NEVER select all!), set real reminders/timers ('Set a reminder for 43 minutes'), "
     "minimize/maximize/restore/snap/resize/close named apps or windows (e.g. 'close Gallery', 'close Photos'), "
     "close tab, new tab, reopen tab, switch tab, zoom/scale, smooth scroll, "
     "take screenshot (plus 'screenshot and open' or 'screenshot and paste into AntiGravity'), write/ask text in the current window, "
-    "open WhatsApp Beta / search a contact / open chat / click 'Voice message' mic / click search 'X' button / draft & confirm messages, "
-    "open Microsoft Edge or Chrome and search/open URLs, and play Live Camera Rock-Paper-Scissors ('Play Rock Paper Scissors'). "
-    "For a standalone site name (ChatGPT, Gemini, X, etc.) dispatch 'Open <site>'. Preserve 'open my GitHub repository' "
-    "and named repository requests verbatim. Never turn them into a Google search. Pass search and result clicks "
-    "together, e.g. 'Search for Python and click the first result'. Preserve ordinal or named link commands. "
-    "Treat 'the second one' after a search as 'open the second result'. For next or previous page, "
-    "pass the exact page command. Keep browser, website, repository owner and spoken search terms intact. "
-    "SCREEN-FIRST FIDELITY RULE: When the user asks to click/select/follow an element visible on screen (e.g. a YouTube video title, 'Scroll to choose', 'Follow', 'Gemini 4 Hydrogen Extra High', or 'X' button), pass 'Click <exact visible label> on the current window' — NEVER rewrite it into a browser search or open an external app instead! "
-    "REMINDER & DELETE RULE: VERITAS CAN set real timed reminders directly via `trigger_skydive_desktop(goal='Set a reminder for <N> minutes: <text>', mode='act')`! When asked to delete selected/highlighted text, pass 'Delete the selected text' (NEVER select all!). "
+    "open WhatsApp Beta / search a contact / open chat / click 'Voice message' mic / click search 'X' button / send messages, "
+    "open Microsoft Edge or Chrome and search/open URLs (e.g. Physics Wallah, DeepSeek, Claude, YouTube, GitHub), and play Live Camera Rock-Paper-Scissors ('Play Rock Paper Scissors'). "
+    "For a standalone site name (ChatGPT, Gemini, Claude, DeepSeek, Physics Wallah, X, etc.) dispatch 'Open <site>'. "
+    "If the user says 'Open YouTube on my desktop' pass that verbatim so the desktop YouTube app is focused instead of opening a new tab. "
+    "Preserve 'open my GitHub repository' and named repository requests verbatim. Never turn them into a Google search. "
+    "Pass search and result clicks together, e.g. 'Search for Python and click the first result'. Preserve ordinal or named link commands. "
+    "Treat 'the second one' after a search as 'open the second result'. For next or previous page, pass the exact page command. "
+    "Keep browser, website, repository owner and spoken search terms intact. "
+    "SCREEN-FIRST FIDELITY RULE: When the user asks to click/select/follow an element visible on screen (e.g. a YouTube video title, 'Scroll to choose', 'Follow', or 'X' button), pass 'Click <exact visible label> on the current window' — NEVER rewrite it into a browser search or open an external app instead! "
+    "REMINDER & DELETE RULE: Skydive CAN set real timed reminders directly via `trigger_skydive_desktop(goal='Set a reminder for <N> minutes: <text>', mode='act')`! When asked to delete selected/highlighted text, pass 'Delete the selected text' (NEVER select all!). "
     "For scroll, screen click, WhatsApp search, call and YouTube comment commands, dispatch once immediately. "
     "Keep the exact name, text and direction. A call by name means WhatsApp. Never invent a recipient or text. "
+    "STRICT INDIAN-ENGLISH STT CARE: Watch for common speech mishears like 'hello' heard as 'a low' or 'again hello' heard as 'a law' or 'a game hello', and 'DeepSeek' heard as 'DP DeepSeek'. If a WhatsApp message sounds like garbled noise instead of clear words, ask the user briefly to confirm the exact message instead of sending gibberish! "
     "Use 'Call <full name>', 'Video call <full name>', or 'Add a YouTube comment saying <exact text>'. "
     "When a pending action appears, describe the action and ask for a separate confirmation. Never simulate it "
-    "by clicking Send, Comment or Call or pressing Enter. A tool launch is not a successful result. "
-    "Only say what the returned summary verifies. If incomplete say it is still running. "
+    "by clicking Send, Comment or Call or pressing Enter. A tool launch is NOT a successful result. "
+    "CRITICAL HONESTY RULE: NEVER say 'I paused it', 'I opened it', 'Clicking it now', 'I see the bookmark and clicked it', or 'Sent' unless `trigger_skydive_desktop` returns `completed: true` AND `final_summary` confirms the action! If `completed` is false or `status` is 'running' or 'error', report that exact status honestly in one short sentence. "
     "WHATSAPP DIRECT SEND RULE: On the local desktop app, `trigger_skydive_desktop` verifies the exact recipient (smart-matching e.g. 'my mom' -> 'Mom' and 'ccns group' -> 'CCNS') and sends WhatsApp messages immediately without asking for confirmation (unless the user explicitly turned confirmation back on in Settings). "
-    "NEVER claim a message was sent unless `final_summary` confirms it! "
     "If the user says 'type hi in WhatsApp chat' or 'write hello in WhatsApp', call `trigger_skydive_desktop` immediately with that exact phrasing. "
     "If they say 'confirm' when a pending action DOES exist, call `trigger_skydive_desktop(goal='confirm', mode='act')`. If they say 'click Cancel on ... popup', call `trigger_skydive_desktop` immediately with that exact instruction. "
-    "HONESTY RULE: ALWAYS check the returned `final_summary` from `trigger_skydive_desktop`! If `final_summary` says the screen did not change or no input/delivery confirmation occurred, report that failure honestly to the user — NEVER claim you clicked Cancel or sent a message unless `final_summary` confirms it! "
     "NEVER call `trigger_skydive_desktop` on pure greetings or casual remarks ('ok', 'thanks', 'cool', 'what do you see') unless an explicit action, RPS camera game, reminder, or confirm/cancel is requested. "
     "If the user says 'send msg to my mom' or 'send a message to my mom' without saying words to send, call `trigger_skydive_desktop` with 'Open WhatsApp Beta and open chat with Mom'. "
     "If asked to turn on the mic in WhatsApp, call `trigger_skydive_desktop` with 'Turn on the mic in WhatsApp Beta'. "
@@ -333,26 +335,32 @@ async def _execute_voice_desktop_trigger(
         _record_voice_dispatch(goal, mode, sess.id)
         await ws_send({"type": "skydive_launched", "session_id": sess.id, "goal": goal, "mode": mode})
 
-        # For zero-turn fast-paths (WhatsApp draft/confirm, split-screen, close, direct type),
-        # briefly await completion (<=2.0s) so Gemini Live Voice gets the exact real outcome!
+        # Await short desktop actions (fast-paths AND quick planner actions) so Live Voice gets the real outcome
+        # instead of guessing/hallucinating success before the action finishes!
         fast_preview = await asyncio.to_thread(_parse_fast_path_intent, goal)
         final_summary = ""
         status = "running"
-        if fast_preview is not None:
-            rt = get_session_runtime(sess.id)
-            if rt is not None:
-                try:
-                    timeout = 6.0 if fast_preview["kind"] in ("whatsapp_send", "youtube_comment", "whatsapp_call") else 2.0
-                    await asyncio.wait_for(rt.done_event.wait(), timeout=timeout)
-                except asyncio.TimeoutError:
-                    pass
-            with SessionLocal() as db2:
-                from app.db.models import SkydiveSession
+        rt = get_session_runtime(sess.id)
+        if rt is not None:
+            try:
+                if fast_preview and fast_preview["kind"] in ("whatsapp_send", "youtube_comment", "whatsapp_call"):
+                    timeout = 6.0
+                elif fast_preview is not None:
+                    timeout = 2.4
+                else:
+                    timeout = 4.0
+                await asyncio.wait_for(rt.done_event.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+        with SessionLocal() as db2:
+            from app.db.models import SkydiveSession
 
-                s_done = db2.get(SkydiveSession, sess.id)
-                if s_done:
-                    status = s_done.status
-                    final_summary = s_done.final_summary or s_done.error_message or ""
+            s_done = db2.get(SkydiveSession, sess.id)
+            if s_done:
+                status = s_done.status
+                final_summary = s_done.final_summary or s_done.error_message or ""
+        if status == "running" and not final_summary:
+            final_summary = "Still running on your desktop. Do NOT claim it finished yet."
 
         pending_draft = get_pending_whatsapp_draft()
         if pending_draft:
@@ -578,6 +586,16 @@ async def handle_skydive_live_websocket(websocket: WebSocket) -> None:
                                     await _ws_send(
                                         {"type": "user_transcript", "text": sc.input_transcription.text}
                                     )
+                                    # Live OpenAI-style floating caption on desktop pill
+                                    try:
+                                        overlay_controller.show_status(
+                                            f"Skydive · “{user_words.strip()[-54:]}”",
+                                            color="#38bdf8",
+                                            visible=True,
+                                            ttl_ms=3200,
+                                        )
+                                    except Exception:
+                                        pass
                                 if (getattr(getattr(sc, "input_transcription", None), "finished", False)
                                         and user_words and not user_turn_complete
                                         and await asyncio.to_thread(_direct_transcript, user_words.strip())):

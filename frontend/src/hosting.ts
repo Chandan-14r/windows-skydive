@@ -2,7 +2,7 @@
 import { EventSourceParserStream } from "eventsource-parser/stream";
 
 export const hosted = import.meta.env.MODE === "showcase" || !["127.0.0.1","localhost","[::1]"].includes(location.hostname);
-export const downloadUrl = "https://github.com/Chandan-14r/windows-skydive/releases/download/v1.2.1/WindowsSkydive-Setup-1.2.1.exe";
+export const downloadUrl = "https://github.com/Chandan-14r/windows-skydive/releases/download/v1.2.2/WindowsSkydive-Setup-1.2.2.exe";
 
 let link: {origin: string; token: string; expiresAt: number} | undefined;
 const changes = new EventTarget();

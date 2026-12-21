@@ -71,7 +71,7 @@ async def issue_code(request: Request):
 @router.get("/pair-ping")
 async def pair_ping():
     """Public loopback reachability probe so Connected Mode detects offline vs blocked vs wrong code."""
-    return {"ok": True, "app": "windows-skydive", "version": "1.2.1"}
+    return {"ok": True, "app": "windows-skydive", "version": "1.2.2"}
 
 
 @router.get("/pair-state")

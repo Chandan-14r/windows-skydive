@@ -40,6 +40,7 @@ import {
   Mic,
   MicOff,
   Monitor,
+  MousePointer2,
   Play,
   Radio,
   ShieldAlert,
@@ -108,6 +109,59 @@ function Wave({ reverse = false }: { reverse?: boolean }) {
       ))}
     </span>
   );
+}
+
+function renderInlineFormatted(text: string) {
+  // Safe React-only inline formatter for **bold** and `code` (zero dangerouslySetInnerHTML)
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return <strong key={idx} className="sd-md-strong">{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return <code key={idx} className="sd-md-code">{part.slice(1, -1)}</code>;
+    }
+    return <span key={idx}>{part}</span>;
+  });
+}
+
+function SkydiveFormattedText({ text }: { text: string }) {
+  const lines = (text || "").split(/\r?\n/);
+  return (
+    <div className="sd-md-body">
+      {lines.map((line, i) => {
+        const trimmed = line.trim();
+        if (!trimmed) return <div key={i} className="sd-md-gap" />;
+        const bullet = /^(?:[-•*])\s+(.+)$/.exec(trimmed);
+        if (bullet) {
+          return (
+            <div key={i} className="sd-md-li">
+              <span className="sd-md-bullet" aria-hidden="true" />
+              <span>{renderInlineFormatted(bullet[1])}</span>
+            </div>
+          );
+        }
+        return <p key={i} className="sd-md-p">{renderInlineFormatted(line)}</p>;
+      })}
+    </div>
+  );
+}
+
+function friendlyModelLabel(raw?: string | null): string {
+  const m = String(raw || "").toLowerCase();
+  if (!m) return "";
+  if (m.includes("universal-site")) return "Universal Site";
+  if (m.includes("browser")) return "Browser";
+  if (m.includes("youtube")) return "YouTube";
+  if (m.includes("screen-first")) return "Screen UI";
+  if (m.includes("win32-rules") || m.includes("os-skill")) return "Fast Action";
+  if (m.includes("app-pack")) return "App Pack";
+  if (m.includes("smart-intent") || m.includes("local")) return "Local Smart";
+  if (m.includes("ollama")) return "Ollama";
+  if (m.includes("groq")) return "Groq AI";
+  if (m.includes("openai")) return "OpenAI";
+  if (m.includes("gemini")) return "Gemini";
+  return raw!.split("/").pop()?.slice(0, 18) || "";
 }
 
 export function SkydiveView(_props: SkydiveViewProps) {
@@ -699,6 +753,25 @@ export function SkydiveView(_props: SkydiveViewProps) {
   useEffect(() => {
     if (thread.current && followThread.current) thread.current.scrollTop = thread.current.scrollHeight;
   }, [message, history]);
+  const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
+  const [cursorTesting, setCursorTesting] = useState(false);
+  const copyTurnText = (id: string, text: string) => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopiedTurnId(id);
+      window.setTimeout(() => setCopiedTurnId((cur) => (cur === id ? null : cur)), 1600);
+    }).catch(() => {});
+  };
+  const triggerCursorDemo = async () => {
+    if (webMode || cursorTesting) return;
+    setCursorTesting(true);
+    try {
+      await api.testGhostCursor();
+    } catch {
+      // silent fallback
+    } finally {
+      window.setTimeout(() => setCursorTesting(false), 900);
+    }
+  };
   const lastStepLatencyMs = liveSteps.length ? liveSteps[liveSteps.length - 1]?.latency_ms : null;
   const updateQuery = useQuery({
     queryKey: ["skydive-update-check"],
@@ -1102,8 +1175,20 @@ export function SkydiveView(_props: SkydiveViewProps) {
               <div className="sd-heading">
                 <h2>
                   <Sparkles />
-                  AI Assistant
+                  Skydive Live
                 </h2>
+                {!webMode && online && (
+                  <button
+                    type="button"
+                    className="sd-cursor-btn"
+                    onClick={() => void triggerCursorDemo()}
+                    disabled={cursorTesting}
+                    title="Watch the virtual AI Ghost Cursor glide & ripple on your screen"
+                  >
+                    <MousePointer2 size={13} />
+                    {cursorTesting ? "Gliding…" : "Test cursor"}
+                  </button>
+                )}
                 <button className="sd-replies" onClick={liveVoice.toggleReplies}
                   aria-label="Spoken replies" aria-pressed={liveVoice.spokenReplies}
                   title={liveVoice.spokenReplies ? "Mute spoken replies" : "Enable spoken replies"}>
@@ -1114,18 +1199,68 @@ export function SkydiveView(_props: SkydiveViewProps) {
                   <Maximize2 />
                 </button>
               </div>
-              <div className="sd-chat" role="log" aria-label="Assistant conversation" ref={thread}
+              <div className="sd-chat sd-feed" role="log" aria-label="Assistant conversation" ref={thread}
                 onScroll={(event) => {
                   const el = event.currentTarget;
                   followThread.current = el.scrollHeight - el.clientHeight - el.scrollTop < 24;
                 }}>
                 {!latest && !message && <div className="sd-welcome">
-                  <span className="sd-avatar" /><p>Hi there! 👋 How can I help you today?</p>
+                  <span className="sd-avatar" />
+                  <div>
+                    <strong className="sd-welcome-title">Ready when you are</strong>
+                    <p>Ask a question or command any app, site, or button on screen.</p>
+                  </div>
                 </div>}
-                {history.map(turn => <p key={turn.id} data-role={turn.role}>
-                  <span className="sr-only">{turn.role === "user" ? "You" : "Skydive"} </span>{turn.text}
-                </p>)}
-                {showMessage && <p>{message}</p>}
+                {history.map((turn, idx) => {
+                  const isLastAssistant = turn.role === "assistant" && idx === history.length - 1;
+                  const metaModel = isLastAssistant ? friendlyModelLabel(activeSession?.model_used) : "";
+                  const metaLatency = isLastAssistant && typeof lastStepLatencyMs === "number" && lastStepLatencyMs >= 0
+                    ? `${lastStepLatencyMs}ms`
+                    : "";
+                  const isErr = isLastAssistant && activeSession?.status === "error";
+                  return turn.role === "user" ? (
+                    <div key={turn.id} className="sd-turn sd-turn-user">
+                      <span className="sd-user-pill">{turn.text}</span>
+                    </div>
+                  ) : (
+                    <article key={turn.id} className={`sd-turn sd-turn-ai${isErr ? " is-error" : ""}`}>
+                      <span className="sd-ai-orb" aria-hidden="true" />
+                      <div className="sd-ai-content">
+                        <SkydiveFormattedText text={turn.text} />
+                        <div className="sd-ai-meta">
+                          <span className={`sd-meta-dot${isErr ? " err" : ""}`} />
+                          <span>{isErr ? "Needs attention" : webMode ? "Web" : "Done"}</span>
+                          {metaModel && <span className="sd-meta-chip">{metaModel}</span>}
+                          {metaLatency && <span className="sd-meta-chip">{metaLatency}</span>}
+                          <button
+                            type="button"
+                            className="sd-copy-btn"
+                            aria-label="Copy response"
+                            onClick={() => copyTurnText(turn.id, turn.text)}
+                          >
+                            {copiedTurnId === turn.id ? <Check size={12} /> : <Copy size={12} />}
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+                {busy && (
+                  <div className="sd-turn sd-turn-ai sd-thinking">
+                    <span className="sd-ai-orb pulse" aria-hidden="true" />
+                    <div className="sd-ai-content">
+                      <span className="sd-shimmer-line">{phaseBanner || "Thinking & planning next action…"}</span>
+                    </div>
+                  </div>
+                )}
+                {!busy && showMessage && (
+                  <article className="sd-turn sd-turn-ai">
+                    <span className="sd-ai-orb" aria-hidden="true" />
+                    <div className="sd-ai-content">
+                      <SkydiveFormattedText text={message || ""} />
+                    </div>
+                  </article>
+                )}
               </div>
               <form
                 onSubmit={(e) => {
@@ -1153,7 +1288,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
             </section>
           </div>
           <footer>
-            <span>Windows Skydive · {webMode ? "Web mode" : connected() ? "Connected mode" : "v1.2.1"}</span>
+            <span>Windows Skydive · {webMode ? "Web mode" : connected() ? "Connected mode" : "v1.2.2"}</span>
             <button onClick={viewRun}>
               <FileCheck2 />
               {webMode ? "Web history" : "Steps & receipt"}
@@ -1443,16 +1578,56 @@ export function SkydiveView(_props: SkydiveViewProps) {
                 </button>
                 {voiceOn && <button onClick={liveVoice.disconnect}>Disconnect voice</button>}
               </div>
-              <div className="sd-chat sd-expanded" role="log" aria-label="Conversation history">
-                {history.map(turn => (
-                  <p key={turn.id} data-role={turn.role}>
-                    <strong>{turn.role === "user" ? "You" : "Skydive"}</strong>{turn.text}
-                  </p>
-                ))}
-                {voiceOn && liveVoice.userTranscript && !history.slice(-2).some(t => t.text === liveVoice.userTranscript) &&
-                  <p data-role="user">{liveVoice.userTranscript}</p>}
-                {showMessage && <p>{message}</p>}
-                {!latest && !message && !liveVoice.userTranscript && <p>Your commands and replies will appear here.</p>}
+              <div className="sd-chat sd-feed sd-expanded" role="log" aria-label="Conversation history">
+                {history.map((turn, idx) => {
+                  const isLastAssistant = turn.role === "assistant" && idx === history.length - 1;
+                  const metaModel = isLastAssistant ? friendlyModelLabel(activeSession?.model_used) : "";
+                  const metaLatency = isLastAssistant && typeof lastStepLatencyMs === "number" && lastStepLatencyMs >= 0
+                    ? `${lastStepLatencyMs}ms`
+                    : "";
+                  return turn.role === "user" ? (
+                    <div key={turn.id} className="sd-turn sd-turn-user">
+                      <span className="sd-user-pill">{turn.text}</span>
+                    </div>
+                  ) : (
+                    <article key={turn.id} className="sd-turn sd-turn-ai">
+                      <span className="sd-ai-orb" aria-hidden="true" />
+                      <div className="sd-ai-content">
+                        <SkydiveFormattedText text={turn.text} />
+                        <div className="sd-ai-meta">
+                          <span className="sd-meta-dot" />
+                          <span>Skydive</span>
+                          {metaModel && <span className="sd-meta-chip">{metaModel}</span>}
+                          {metaLatency && <span className="sd-meta-chip">{metaLatency}</span>}
+                          <button
+                            type="button"
+                            className="sd-copy-btn"
+                            aria-label="Copy response"
+                            onClick={() => copyTurnText(turn.id, turn.text)}
+                          >
+                            {copiedTurnId === turn.id ? <Check size={12} /> : <Copy size={12} />}
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+                {voiceOn && liveVoice.userTranscript && !history.slice(-2).some(t => t.text === liveVoice.userTranscript) && (
+                  <div className="sd-turn sd-turn-user">
+                    <span className="sd-user-pill">{liveVoice.userTranscript}</span>
+                  </div>
+                )}
+                {showMessage && (
+                  <article className="sd-turn sd-turn-ai">
+                    <span className="sd-ai-orb pulse" aria-hidden="true" />
+                    <div className="sd-ai-content">
+                      <SkydiveFormattedText text={message || ""} />
+                    </div>
+                  </article>
+                )}
+                {!latest && !message && !liveVoice.userTranscript && (
+                  <p className="sd-empty-feed">Your questions, actions, and live answers will appear here.</p>
+                )}
               </div>
               {voiceOn && <p><Radio size={14} /> {liveVoice.statusMessage}</p>}
               {liveVoice.error && <p role="alert">{liveVoice.error}</p>}

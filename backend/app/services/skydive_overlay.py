@@ -1,4 +1,4 @@
-"""Click-through transparent Always-On-Top Windows HUD overlay for VERITAS Skydive.
+"""Click-through transparent Always-On-Top Windows HUD overlay for Windows Skydive.
 
 Run as a lightweight isolated subprocess (`python -m app.services.skydive_overlay`) so
 Tkinter owns the main thread cleanly without blocking FastAPI's asyncio event loop.
@@ -211,10 +211,16 @@ class SkydiveOverlayHUD:
         self._pulse_phase = 0
         self._current_target: dict[str, Any] | None = None
         self._target_expires_at: float | None = None
-        self._status_text = "VERITAS SKYDIVE · ESC ×2 ABORT"
-        self._status_tone = "#14b8a6"
+        self._status_text = "Skydive · Ready"
+        self._status_tone = "#38bdf8"
         self._status_visible = False
         self._status_expires_at: float | None = None
+        self._status_detail = ""
+        self._answer_title = ""
+        self._answer_body = ""
+        self._answer_tone = "#38bdf8"
+        self._answer_visible = False
+        self._answer_expires_at: float | None = None
 
         # Virtual AI Ghost Cursor ("external mouse") state
         self._cursor_visible = False
@@ -246,6 +252,7 @@ class SkydiveOverlayHUD:
             self._is_mapped = True
         elif not visible and self._is_mapped:
             self.canvas.delete("status_pill")
+            self.canvas.delete("answer_card")
             self.canvas.delete("target_hud")
             self.canvas.delete("ai_cursor")
             self.canvas.delete("ai_ripple")
@@ -273,37 +280,188 @@ class SkydiveOverlayHUD:
             pass
         self.cmd_queue.put({"cmd": "quit"})
 
+    def _create_rounded_rect(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        radius: float,
+        **kwargs: Any,
+    ) -> int:
+        r = max(2.0, min(radius, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+        pts = [
+            x0 + r, y0,
+            x1 - r, y0,
+            x1, y0,
+            x1, y0 + r,
+            x1, y1 - r,
+            x1, y1,
+            x1 - r, y1,
+            x0 + r, y1,
+            x0, y1,
+            x0, y1 - r,
+            x0, y0 + r,
+            x0, y0,
+        ]
+        return self.canvas.create_polygon(pts, smooth=True, splinesteps=18, **kwargs)
+
     def _draw_status_pill(self) -> None:
         self.canvas.delete("status_pill")
         if not self._status_visible:
             return
         # Center on the primary display rather than straddling a multi-monitor bezel
-        cx = max(120, min(self.width - 120, -self.origin_x + self.primary_w // 2))
-        cy = max(20, min(self.height - 20, -self.origin_y + 24))
-        text = self._status_text[:92]
-        pad_x = 18
-        text_id = self.canvas.create_text(
-            cx,
-            cy,
-            text=text,
-            fill="#f8fafc",
-            font=("Segoe UI", 10, "bold"),
-            tags="status_pill",
+        cx = max(160, min(self.width - 160, -self.origin_x + self.primary_w // 2))
+        cy = max(26, min(self.height - 26, -self.origin_y + 28))
+        raw = str(self._status_text or "").strip()
+        # Strip any legacy VERITAS prefix so the standalone overlay feels sleek and crisp
+        raw = raw.replace("VERITAS SKYDIVE", "Skydive").replace("VERITAS", "Skydive").strip()
+        if raw.lower().startswith("skydive ·"):
+            body = raw[9:].strip()
+        elif raw.lower().startswith("skydive "):
+            body = raw[8:].strip()
+        elif raw.lower() == "skydive":
+            body = "Working…"
+        else:
+            body = raw
+        body = body[:86]
+        display = body or "Working…"
+
+        # Measure brand + live caption side by side in a sleek Dynamic-Island-style rounded pill
+        brand_id = self.canvas.create_text(
+            0, 0, text="Skydive", fill="#f8fafc",
+            font=("Segoe UI", 9, "bold"), anchor="w", tags="status_pill",
         )
-        bbox = self.canvas.bbox(text_id)
-        if bbox:
-            x0, y0, x1, y1 = bbox
-            bg = self.canvas.create_rectangle(
-                x0 - pad_x,
-                y0 - 6,
-                x1 + pad_x,
-                y1 + 6,
-                fill="#0b1118",
-                outline=self._status_tone,
-                width=2,
-                tags="status_pill",
+        b_box = self.canvas.bbox(brand_id) or (0, 0, 50, 14)
+        bw = b_box[2] - b_box[0]
+
+        cap_id = self.canvas.create_text(
+            0, 0, text=display, fill="#cbd5e1",
+            font=("Segoe UI", 9), anchor="w", tags="status_pill",
+        )
+        c_box = self.canvas.bbox(cap_id) or (0, 0, 80, 14)
+        cw = c_box[2] - c_box[0]
+
+        dot_r = 4
+        gap_dot_brand = 9
+        gap_sep = 10
+        pad_x = 16
+        pad_y = 9
+        content_w = (dot_r * 2) + gap_dot_brand + bw + gap_sep + 1 + gap_sep + cw
+        pill_w = content_w + pad_x * 2
+        pill_h = max(b_box[3] - b_box[1], c_box[3] - c_box[1]) + pad_y * 2
+        x0 = cx - pill_w / 2.0
+        y0 = cy - pill_h / 2.0
+        x1 = cx + pill_w / 2.0
+        y1 = cy + pill_h / 2.0
+
+        # Subtle dark glass pill with thin tonal ring
+        bg = self._create_rounded_rect(
+            x0, y0, x1, y1, pill_h / 2.0,
+            fill="#0b1220", outline=self._status_tone, width=1, tags="status_pill",
+        )
+        # Inner hairline highlight along the top edge
+        self.canvas.create_line(
+            x0 + pill_h / 2.0, y0 + 2, x1 - pill_h / 2.0, y0 + 2,
+            fill="#1e293b", width=1, tags="status_pill",
+        )
+
+        # Animated live status dot (subtle pulse halo)
+        dot_cx = x0 + pad_x + dot_r
+        halo_r = dot_r + 1.5 + (self._pulse_phase % 6) * 0.55
+        self.canvas.create_oval(
+            dot_cx - halo_r, cy - halo_r, dot_cx + halo_r, cy + halo_r,
+            outline=self._status_tone, width=1, tags="status_pill",
+        )
+        self.canvas.create_oval(
+            dot_cx - dot_r, cy - dot_r, dot_cx + dot_r, cy + dot_r,
+            fill=self._status_tone, outline="", tags="status_pill",
+        )
+
+        brand_x = dot_cx + dot_r + gap_dot_brand
+        self.canvas.coords(brand_id, brand_x, cy)
+        sep_x = brand_x + bw + gap_sep
+        self.canvas.create_line(sep_x, cy - 6, sep_x, cy + 6, fill="#334155", width=1, tags="status_pill")
+        self.canvas.coords(cap_id, sep_x + 1 + gap_sep, cy)
+        self.canvas.tag_lower(bg)
+
+    def _draw_answer_card(self) -> None:
+        """Render a sleek ChatGPT/Operator-style rounded answer card right below the top pill."""
+        self.canvas.delete("answer_card")
+        if not self._answer_visible or not self._answer_body:
+            return
+        cx = max(280, min(self.width - 280, -self.origin_x + self.primary_w // 2))
+        top_y = max(58, min(self.height - 200, -self.origin_y + 58))
+        max_text_w = min(500, max(280, self.primary_w - 80))
+
+        title_txt = (self._answer_title or "").strip()[:90]
+        body_txt = (self._answer_body or "").strip()[:560]
+
+        pad_x = 18
+        pad_y = 14
+        cur_y = top_y + pad_y
+
+        header_id = self.canvas.create_text(
+            cx - max_text_w / 2.0 + 18,
+            cur_y,
+            text="Skydive",
+            fill="#f8fafc",
+            font=("Segoe UI", 9, "bold"),
+            anchor="nw",
+            tags="answer_card",
+        )
+        hb = self.canvas.bbox(header_id) or (0, 0, 50, 14)
+        if title_txt:
+            q_id = self.canvas.create_text(
+                hb[2] + 10,
+                cur_y,
+                text=f"· {title_txt}",
+                fill="#94a3b8",
+                font=("Segoe UI", 9),
+                anchor="nw",
+                width=max(120, max_text_w - 96),
+                tags="answer_card",
             )
-            self.canvas.tag_lower(bg, text_id)
+            qb = self.canvas.bbox(q_id) or hb
+            cur_y = max(hb[3], qb[3]) + 8
+        else:
+            cur_y = hb[3] + 8
+
+        body_id = self.canvas.create_text(
+            cx - max_text_w / 2.0,
+            cur_y,
+            text=body_txt,
+            fill="#e2e8f0",
+            font=("Segoe UI", 10),
+            anchor="nw",
+            width=max_text_w,
+            tags="answer_card",
+        )
+        bb = self.canvas.bbox(body_id) or (0, cur_y, max_text_w, cur_y + 20)
+        card_w = max_text_w + pad_x * 2
+        card_h = (bb[3] - top_y) + pad_y
+        x0 = cx - card_w / 2.0
+        x1 = cx + card_w / 2.0
+        y0 = top_y
+        y1 = top_y + card_h
+
+        bg = self._create_rounded_rect(
+            x0, y0, x1, y1, 18.0,
+            fill="#0b1220", outline=self._answer_tone, width=1, tags="answer_card",
+        )
+        # Subtle glowing dot next to "Skydive" header
+        dot_x = cx - max_text_w / 2.0 + 5
+        dot_y = top_y + pad_y + 7
+        self.canvas.create_oval(
+            dot_x - 4, dot_y - 4, dot_x + 4, dot_y + 4,
+            fill=self._answer_tone, outline="", tags="answer_card",
+        )
+        # Inner hairline divider under header
+        self.canvas.create_line(
+            x0 + pad_x, cur_y - 4, x1 - pad_x, cur_y - 4,
+            fill="#1e293b", width=1, tags="answer_card",
+        )
+        self.canvas.tag_lower(bg)
 
     def _draw_target(self) -> None:
         self.canvas.delete("target_hud")
@@ -439,25 +597,41 @@ class SkydiveOverlayHUD:
         x, y = int(round(nx)), int(round(ny))
         color = self._cursor_color
 
-        # Crisp external AI pointer arrow (distinct from user's Windows cursor)
+        # Crisp external AI pointer arrow (distinct, bold, high-contrast over both dark and light apps)
+        shadow_pts = [
+            x + 1, y + 2,
+            x + 1, y + 27,
+            x + 8, y + 21,
+            x + 13, y + 30,
+            x + 18, y + 28,
+            x + 12, y + 19,
+            x + 21, y + 19,
+        ]
+        self.canvas.create_polygon(
+            shadow_pts,
+            fill="#020617",
+            outline="#020617",
+            width=1,
+            tags="ai_cursor",
+        )
         pts = [
             x, y,
-            x, y + 22,
-            x + 6, y + 17,
-            x + 11, y + 25,
-            x + 15, y + 23,
-            x + 10, y + 15,
-            x + 17, y + 15,
+            x, y + 25,
+            x + 7, y + 19,
+            x + 12, y + 28,
+            x + 17, y + 26,
+            x + 11, y + 17,
+            x + 20, y + 17,
         ]
         self.canvas.create_polygon(
             pts,
-            fill="#0b1220",
+            fill="#0f172a",
             outline=color,
             width=2,
             tags="ai_cursor",
         )
-        # Small tip glow dot
-        self.canvas.create_oval(x - 2, y - 2, x + 2, y + 2, fill="#ffffff", outline=color, width=1, tags="ai_cursor")
+        # Crisp bright tip dot so exact click coordinate is unmistakable
+        self.canvas.create_oval(x - 3, y - 3, x + 3, y + 3, fill="#ffffff", outline=color, width=1, tags="ai_cursor")
 
         tag_text = f"Skydive · {self._cursor_label}" if self._cursor_label else "Skydive AI"
         lx = x + 20 if x < self.width - 220 else x - 110
@@ -473,11 +647,12 @@ class SkydiveOverlayHUD:
         )
         bb = self.canvas.bbox(tid)
         if bb:
-            bg = self.canvas.create_rectangle(
-                bb[0] - 8,
+            bg = self._create_rounded_rect(
+                bb[0] - 10,
                 bb[1] - 4,
-                bb[2] + 8,
+                bb[2] + 10,
                 bb[3] + 4,
+                10.0,
                 fill="#0b1220",
                 outline=color,
                 width=1,
@@ -488,6 +663,7 @@ class SkydiveOverlayHUD:
     def _tick(self) -> None:
         now = time.monotonic()
         redraw_status = False
+        redraw_answer = False
         redraw_target = False
         redraw_cursor = False
         try:
@@ -508,6 +684,19 @@ class SkydiveOverlayHUD:
                     else:
                         self._status_expires_at = None
                     redraw_status = True
+                elif cmd == "answer":
+                    self._answer_title = str(msg.get("title") or "").strip()
+                    self._answer_body = str(msg.get("body") or "").strip()
+                    self._answer_tone = str(msg.get("color") or "#38bdf8")
+                    self._answer_visible = bool(self._answer_body)
+                    ttl = msg.get("ttl_ms")
+                    ttl_ms = int(ttl) if ttl is not None else 7500
+                    self._answer_expires_at = (now + ttl_ms / 1000.0) if (self._answer_visible and ttl_ms > 0) else None
+                    redraw_answer = True
+                elif cmd == "clear_answer":
+                    self._answer_visible = False
+                    self._answer_expires_at = None
+                    redraw_answer = True
                 elif cmd == "target":
                     self._current_target = msg
                     ttl = msg.get("ttl_ms")
@@ -567,11 +756,14 @@ class SkydiveOverlayHUD:
                     self._target_expires_at = None
                     self._status_visible = False
                     self._status_expires_at = None
+                    self._answer_visible = False
+                    self._answer_expires_at = None
                     self._cursor_visible = False
                     self._cursor_expires_at = None
                     self._ripples.clear()
                     redraw_target = True
                     redraw_status = True
+                    redraw_answer = True
                     redraw_cursor = True
         except queue.Empty:
             pass
@@ -584,6 +776,10 @@ class SkydiveOverlayHUD:
             self._status_visible = False
             self._status_expires_at = None
             redraw_status = True
+        if self._answer_expires_at is not None and now >= self._answer_expires_at:
+            self._answer_visible = False
+            self._answer_expires_at = None
+            redraw_answer = True
         if self._cursor_expires_at is not None and now >= self._cursor_expires_at:
             self._cursor_visible = False
             self._cursor_expires_at = None
@@ -591,6 +787,7 @@ class SkydiveOverlayHUD:
 
         need_visible = bool(
             self._status_visible
+            or self._answer_visible
             or self._current_target is not None
             or self._cursor_visible
             or self._ripples
@@ -601,8 +798,12 @@ class SkydiveOverlayHUD:
             return
 
         self._set_visible(True)
-        if redraw_status:
+        if redraw_status or self._status_visible:
+            if not redraw_status:
+                self._pulse_phase += 1
             self._draw_status_pill()
+        if redraw_answer:
+            self._draw_answer_card()
         if redraw_target or self._current_target is not None:
             self._pulse_phase += 1
             self._draw_target()

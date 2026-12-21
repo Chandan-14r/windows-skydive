@@ -26,6 +26,34 @@ _SITES = {
     "googleclassroom": "classroom.google.com", "googlecolab": "colab.research.google.com",
     "wikipedia": "www.wikipedia.org", "amazon": "www.amazon.in", "flipkart": "www.flipkart.com",
     "netflix": "www.netflix.com", "bing": "www.bing.com", "duckduckgo": "duckduckgo.com",
+    "physicswallah": "www.pw.live", "pw": "www.pw.live", "pwlive": "www.pw.live",
+    "unacademy": "unacademy.com", "vedantu": "www.vedantu.com", "byjus": "byjus.com",
+    "geeksforgeeks": "www.geeksforgeeks.org", "gfg": "www.geeksforgeeks.org",
+    "codechef": "www.codechef.com", "codeforces": "codeforces.com",
+    "coursera": "www.coursera.org", "udemy": "www.udemy.com",
+    "hotstar": "www.hotstar.com", "jiocinema": "www.jiocinema.com",
+    "primevideo": "www.primevideo.com", "swiggy": "www.swiggy.com",
+    "zomato": "www.zomato.com", "irctc": "www.irctc.co.in",
+    "internshala": "internshala.com", "nptel": "nptel.ac.in", "swayam": "swayam.gov.in",
+    "zerodha": "zerodha.com", "kite": "kite.zerodha.com", "groww": "groww.in",
+    "myntra": "www.myntra.com", "meesho": "www.meesho.com", "ajio": "www.ajio.com",
+    "linear": "linear.app", "excalidraw": "excalidraw.com", "codepen": "codepen.io",
+    "supabase": "supabase.com", "cloudflare": "www.cloudflare.com", "railway": "railway.app",
+    "render": "render.com", "netlify": "www.netlify.com", "replit": "replit.com",
+    "overleaf": "www.overleaf.com", "arxiv": "arxiv.org", "scholar": "scholar.google.com",
+    "googlescholar": "scholar.google.com", "pubmed": "pubmed.ncbi.nlm.nih.gov",
+    "duolingo": "www.duolingo.com", "khanacademy": "www.khanacademy.org",
+    "crunchyroll": "www.crunchyroll.com", "chess": "www.chess.com", "lichess": "lichess.org",
+    "cricbuzz": "www.cricbuzz.com", "espncricinfo": "www.espncricinfo.com",
+    "imdb": "www.imdb.com", "letterboxd": "letterboxd.com", "goodreads": "www.goodreads.com",
+    "tradingview": "www.tradingview.com", "substack": "substack.com",
+    "producthunt": "www.producthunt.com", "hackernews": "news.ycombinator.com",
+    "behance": "www.behance.net", "dribbble": "dribbble.com", "jiosaavn": "www.jiosaavn.com",
+    "soundcloud": "soundcloud.com", "makemytrip": "www.makemytrip.com",
+    "airbnb": "www.airbnb.co.in", "booking": "www.booking.com",
+    "paytm": "paytm.com", "phonepe": "www.phonepe.com", "steam": "store.steampowered.com",
+    "devto": "dev.to", "hashnode": "hashnode.com", "dockerhub": "hub.docker.com",
+    "pypi": "pypi.org", "mdn": "developer.mozilla.org", "w3schools": "www.w3schools.com",
 }
 _SEARCH = {
     "reddit": "https://www.reddit.com/search/?q=",
@@ -53,6 +81,12 @@ def direct_url(query: str) -> str | None:
     key = q.lower().replace(" ", "")
     if key in _SITES:
         return "https://" + _SITES[key] + "/"
+    # Tolerate single short STT noise prefix before a known site (e.g. "DP DeepSeek" -> "deepseek")
+    noise_m = re.fullmatch(r"(?:dp|db|dd|di|uh|um|er|ah)\s+(.+)", q, re.I)
+    if noise_m:
+        nk = noise_m[1].lower().replace(" ", "")
+        if nk in _SITES:
+            return "https://" + _SITES[nk] + "/"
     if re.fullmatch(r"(?:my|our) (?:git ?hub )?(?:repos?|repositories|repository)(?: on git ?hub)?", q, re.I):
         return "https://github.com/repos"
     # Never infer an owner from the Windows login, git config or another user's URL.
@@ -82,11 +116,191 @@ def direct_url(query: str) -> str | None:
         return _SEARCH["github"] + quote_plus(name)
     # Exclude local files, Windows paths, arbitrary schemes and extra command-line arguments.
     if re.fullmatch(r'https?://[^\s"\\]+', q, re.I):
-        return q
+        return None if is_lookalike_spoof_host(urlsplit(q).hostname or "") else q
     if re.fullmatch(r'(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#][^\s"\\]*)?', q, re.I):
         if not re.search(r"\.(?:exe|bat|cmd|ps1|pdf|docx?|xlsx?|txt|py|js|jpg|png|zip)$", q, re.I):
-            return "https://" + q
+            host = urlsplit("https://" + q).hostname or ""
+            return None if is_lookalike_spoof_host(host) else "https://" + q
     return None
+
+
+_KNOWN_BRAND_TLDS = frozenset({
+    "github.com", "google.com", "youtube.com", "microsoft.com", "apple.com",
+    "amazon.com", "amazon.in", "paypal.com", "facebook.com", "instagram.com",
+    "whatsapp.com", "linkedin.com", "openai.com", "chatgpt.com", "claude.ai",
+    "x.com", "twitter.com", "reddit.com", "netflix.com",
+})
+_SITE_CACHE_LOCK = None
+_RESOLVED_SITE_CACHE: dict[str, str] = {}
+_CACHE_LOADED = False
+_BLOCKED_SITE_WORDS = frozenset({
+    "popup", "pop-up", "modal", "dialog", "dialogue", "menu", "settings", "setting",
+    "folder", "folders", "file", "files", "tab", "tabs", "window", "windows", "app", "apps",
+    "screenshot", "screenshots", "downloads", "download", "desktop", "documents", "document",
+    "pictures", "picture", "photos", "photo", "music", "videos", "video", "bookmark", "bookmarks",
+    "link", "links", "post", "posts", "tweet", "tweets", "result", "results", "chat", "chats",
+    "message", "messages", "email", "emails", "camera", "mic", "microphone", "calculator",
+    "notepad", "browser", "panel", "sidebar", "drawer", "console", "terminal", "editor",
+    "explorer", "manager", "control", "task", "recycle", "bin", "this", "that", "it", "here",
+    "there", "door", "page", "screen", "home", "back", "forward", "previous", "next",
+})
+
+
+def is_lookalike_spoof_host(hostname: str) -> bool:
+    """Reject spoofed subdomains like github.com.example.net or paypal.com.evil.org."""
+    h = (hostname or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    for brand in _KNOWN_BRAND_TLDS:
+        if h != brand and not h.endswith("." + brand) and (brand + ".") in h:
+            return True
+    return False
+
+
+def _cache_file_path():
+    from pathlib import Path
+    try:
+        from app.config import settings
+        base = Path(str(getattr(settings, "data_dir", "") or "data"))
+    except Exception:
+        base = Path("data")
+    return base / "site_cache.json"
+
+
+def _load_site_cache() -> dict[str, str]:
+    global _CACHE_LOADED
+    if _CACHE_LOADED:
+        return _RESOLVED_SITE_CACHE
+    _CACHE_LOADED = True
+    try:
+        import json
+        p = _cache_file_path()
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if isinstance(k, str) and isinstance(v, str) and safe_destination(v):
+                        _RESOLVED_SITE_CACHE[k.lower()] = v
+    except Exception:
+        pass
+    return _RESOLVED_SITE_CACHE
+
+
+def _save_site_cache(key: str, url: str) -> None:
+    if not safe_destination(url):
+        return
+    try:
+        import json
+        cache = _load_site_cache()
+        cache[key.lower()] = url
+        p = _cache_file_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        # Keep cache bounded to 250 entries
+        if len(cache) > 250:
+            oldest = list(cache.keys())[0]
+            cache.pop(oldest, None)
+        p.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def parse_universal_site_request(text: str) -> str | None:
+    """Detect single-target 'Open/Visit/Go to <any site name>' candidates without swallowing OS/UI commands."""
+    raw = " ".join((text or "").split()).rstrip(".!?")
+    raw = re.sub(r"^(?:(?:(?:hey |ok )?(?:sky ?dive|veritas)|please|could you|would you|can you)[, ]+)+", "", raw, flags=re.I)
+    raw = re.sub(r",? please$", "", raw, flags=re.I).strip()
+    m = re.fullmatch(rf"(?:{_NAV})\s+(?:the\s+|my\s+)?(.+)", raw, re.I)
+    if not m:
+        return None
+    target = m[1].strip("\"' ").strip()
+    target = re.sub(r"\s+(?:website|web\s*site|site|web\s*app|homepage|home\s*page)$", "", target, flags=re.I).strip()
+    if not target or len(target) > 48:
+        return None
+    words = target.lower().split()
+    if len(words) > 4:
+        return None
+    if re.search(r"[\\/:;@#]|(?:\.(?:exe|bat|cmd|ps1|pdf|docx?|xlsx?|txt|py|js|ts|png|jpe?g|mp4|zip))$", target, re.I):
+        return None
+    if re.search(r"\b(?:and|then|in|on|from|for|with|to|into|desktop)\b", target, re.I):
+        return None
+    if any(w in _BLOCKED_SITE_WORDS for w in words):
+        return None
+    # Reject single short generic verbs/adjectives
+    if len(words) == 1 and len(words[0]) < 2:
+        return None
+    return target
+
+
+def _unwrap_ddg_url(href: str) -> str:
+    """Extract the real target HTTPS URL from a DuckDuckGo HTML redirect link."""
+    import html as _html
+    raw = _html.unescape(href or "").strip()
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    parts = urlsplit(raw)
+    if "duckduckgo.com" in (parts.hostname or "").lower() and "/l/" in parts.path:
+        uddg = parse_qs(parts.query).get("uddg", [""])[0]
+        if uddg:
+            raw = uddg
+    return raw
+
+
+def resolve_official_site_url(query: str, *, timeout_sec: float = 1.6) -> tuple[str | None, str]:
+    """Resolve ANY website name to its verified official HTTPS URL (cached + DDG lookup, zero CAPTCHA bypass).
+
+    Returns (url, source) where source is one of: 'direct', 'cache', 'live_search', or 'search_fallback'.
+    """
+    cleaned = re.sub(r"^(?:dp|db|dd|di|uh|um|er|ah)\s+", "", " ".join((query or "").split()), flags=re.I).strip()
+    cleaned = re.sub(r"\s+(?:website|web\s*site|site|homepage|home\s*page)$", "", cleaned, flags=re.I).strip()
+    if not cleaned:
+        return None, "search_fallback"
+    direct = direct_url(cleaned)
+    if direct and safe_destination(direct):
+        return direct, "direct"
+
+    cache_key = re.sub(r"[^a-z0-9]+", "", cleaned.lower())
+    cache = _load_site_cache()
+    if cache_key and cache_key in cache:
+        return cache[cache_key], "cache"
+
+    # Safe live official-site lookup via DuckDuckGo HTML (never bypasses CAPTCHAs or non-200 responses)
+    tokens = [t for t in re.findall(r"[a-z0-9]+", cleaned.lower()) if len(t) >= 2]
+    try:
+        import urllib.request
+        ddg_url = f"https://html.duckduckgo.com/html/?q={quote_plus(cleaned + ' official site')}"
+        req = urllib.request.Request(
+            ddg_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None, "search_fallback"
+            body = resp.read(160_000).decode("utf-8", errors="ignore")
+        low_body = body.lower()
+        if any(marker in low_body for marker in ("captcha", "anomaly-modal", "bots use duckduckgo")):
+            return None, "search_fallback"
+        for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', body, re.I | re.S):
+            candidate = _unwrap_ddg_url(m.group(1))
+            if not candidate.lower().startswith("https://") or not safe_destination(candidate):
+                continue
+            host = (urlsplit(candidate).hostname or "").lower().removeprefix("www.")
+            if not host or "duckduckgo.com" in host or is_lookalike_spoof_host(host):
+                continue
+            title_txt = re.sub(r"<[^>]+>", " ", m.group(2)).lower()
+            host_flat = re.sub(r"[^a-z0-9]+", "", host)
+            if tokens and (all(t in host_flat for t in tokens[:2]) or any(t in host_flat for t in tokens) and all(t in (host_flat + " " + title_txt) for t in tokens)):
+                # Normalize to clean origin root when user asked for the site homepage
+                parsed_c = urlsplit(candidate)
+                root_url = f"https://{parsed_c.hostname}/" if len(parsed_c.path.strip("/")) == 0 else candidate
+                if cache_key:
+                    _save_site_cache(cache_key, root_url)
+                return root_url, "live_search"
+    except Exception:
+        pass
+    return None, "search_fallback"
 
 
 def browser_url(query: str, verb: str) -> str:
@@ -164,6 +378,9 @@ def parse_browser(text: str) -> dict | None:
     if site_search:
         text = f"search for {site_search[2]} on {site_search[1]}"
     if re.search(r";|(?:\band|\bthen) (?:then|click|double[- ]click|right[- ]click|type|send|write|open|launch|select|scroll|press|close|download|save|copy|paste|drag|wait|compute|calculate|search)\b", text, re.I):
+        return None
+    # Explicit "on my desktop" / "desktop app" requests must target the desktop/PWA window, not a new browser tab.
+    if not browser and re.search(r"\b(?:on|in|from)\s+(?:my\s+|the\s+)?desktop(?:\s+app)?$|\bdesktop\s+app$", text, re.I):
         return None
     if not follow and (label := link_request(text)):
         return {"kind": "browser_link", "label": label}

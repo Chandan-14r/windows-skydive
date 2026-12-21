@@ -100,6 +100,10 @@ export const api = {
     requestJson<{ cleared: boolean }>("/skydive/overlay/clear", {
       method: "POST",
     }),
+  testGhostCursor: () =>
+    requestJson<{ ok: boolean; points: number[][]; message: string }>("/skydive/overlay/test-cursor", {
+      method: "POST",
+    }),
   getOverlayContext: (refresh = false) =>
     requestJson<OverlayContextResponse>(`/skydive/overlay/context${refresh ? "?refresh=true" : ""}`),
   showOverlay: (target_hwnd?: number) =>

@@ -295,12 +295,21 @@ def verified_model_target(items: list[dict], x, y, *, typing: bool = False) -> d
     if x is None and y is None and typing:
         matches = [c for c in visible if c.get("focused")]
     elif isinstance(x, (float, int)) and isinstance(y, (float, int)) and 0 < x < 999 and 0 < y < 999:
-        matches = [c for c in visible if abs(x - c["norm_x"]) <= 4 and abs(y - c["norm_y"]) <= 4]
+        matches = [c for c in visible if abs(x - c["norm_x"]) <= 6 and abs(y - c["norm_y"]) <= 6]
         if not matches:
+            enclosing: list[tuple[int, dict]] = []
             for c in visible:
                 bounds = c.get("norm_bounds")
-                if bounds and bounds[0] < x < bounds[2] and bounds[1] < y < bounds[3]:
-                    matches.append(c)
+                if bounds and bounds[0] <= x <= bounds[2] and bounds[1] <= y <= bounds[3]:
+                    area = max(1, (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]))
+                    enclosing.append((area, c))
+            if enclosing:
+                enclosing.sort(key=lambda pair: pair[0])
+                # Pick the tightest enclosing control (e.g. a bookmark button inside a toolbar container)
+                matches = [enclosing[0][1]]
+        elif len(matches) > 1:
+            matches.sort(key=lambda c: (abs(x - c["norm_x"]) ** 2 + abs(y - c["norm_y"]) ** 2))
+            matches = [matches[0]]
     else:
         return None
     if len(matches) != 1:

@@ -249,7 +249,7 @@ async def transcribe_voice(request: Request):
 import time
 import urllib.request
 
-_APP_VERSION = "1.2.1"
+_APP_VERSION = "1.2.2"
 _update_cache: tuple[float, dict] | None = None
 
 
@@ -707,6 +707,34 @@ async def confirm_or_cancel_whatsapp_draft(payload: WhatsAppDraftConfirmRequest,
 def clear_skydive_overlay():
     overlay_controller.clear_all()
     return {"cleared": True}
+
+
+@router.post("/overlay/test-cursor")
+async def test_ghost_cursor_route():
+    """Safely demonstrate the Virtual AI Ghost Cursor & rounded Answer Card without clicking real apps."""
+    import ctypes
+    try:
+        sw = int(ctypes.windll.user32.GetSystemMetrics(0)) or 1920
+        sh = int(ctypes.windll.user32.GetSystemMetrics(1)) or 1080
+    except Exception:
+        sw, sh = 1920, 1080
+    p1 = (int(sw * 0.34), int(sh * 0.42))
+    p2 = (int(sw * 0.62), int(sh * 0.56))
+    overlay_controller.show_status("Skydive · Ghost Cursor demo", color="#38bdf8", visible=True, ttl_ms=4200)
+    overlay_controller.show_answer(
+        "Ghost Cursor active",
+        "Your virtual AI pointer glides smoothly and pulses on verified clicks — without locking your real mouse.",
+        color="#38bdf8",
+        ttl_ms=4200,
+    )
+    overlay_controller.move_cursor(p1[0], p1[1], label="Gliding…", color="#38bdf8", ttl_ms=3400)
+
+    async def _step2() -> None:
+        await asyncio.sleep(0.42)
+        overlay_controller.pulse_click(p2[0], p2[1], button="left", label="Demo click", color="#10b981", ttl_ms=2600)
+
+    asyncio.create_task(_step2())
+    return {"ok": True, "points": [p1, p2], "message": "Ghost Cursor demo gliding across your primary display."}
 
 
 class OverlayHotkeyRequest(BaseModel):

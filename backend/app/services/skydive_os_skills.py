@@ -164,6 +164,43 @@ def _is_veritas_ui_window(title: str, proc: str) -> bool:
     return "veritas —" in t_low or "veritas -" in t_low or "truth command center" in t_low
 
 
+def _is_standalone_browser_pwa(title: str, proc: str) -> bool:
+    """True for installed PWAs / standalone YouTube desktop windows without a browser tab-bar title suffix."""
+    tl = str(title or "").strip().lower()
+    pl = str(proc or "").strip().lower()
+    if pl not in _BROWSER_PROC_SET:
+        return bool(tl)
+    return not any(
+        suf in tl
+        for suf in (
+            "- microsoft edge",
+            "- google chrome",
+            "- mozilla firefox",
+            "- brave",
+            "— microsoft edge",
+            "— google chrome",
+            "— mozilla firefox",
+            "— brave",
+        )
+    )
+
+
+def _find_standalone_app_window(app_name: str) -> dict[str, Any] | None:
+    """Return an open standalone/PWA desktop window (e.g. YouTube Desktop App) if present."""
+    q = " ".join(str(app_name or "").lower().split()).strip()
+    if not q:
+        return None
+    for w in skydive_perception.list_open_windows_sync(limit=48):
+        title = str(w.get("title") or "")
+        proc = str(w.get("process") or "").lower()
+        t_low = title.lower()
+        if _is_veritas_ui_window(title, proc):
+            continue
+        if q in t_low and _is_standalone_browser_pwa(title, proc):
+            return w
+    return None
+
+
 def _find_matching_window(query: str, *, exclude_veritas: bool = True) -> dict[str, Any] | None:
     q = " ".join(str(query or "").lower().split()).strip()
     if not q or q in ("it", "this", "that", "current", "active", "window", "app", "tab"):
@@ -553,6 +590,8 @@ def _parse_rules_os_skill(raw_goal: str) -> dict[str, Any] | None:
     # --- 6. Tab & Browser Controls ---
     if re.match(r"^close\s+(?:the\s+|this\s+|current\s+)?tab$", low):
         return {"skill": "close_tab", "args": {}}
+    if re.match(r"^close\s+(?:the\s+|this\s+|that\s+|current\s+)?(?:video|youtube\s+video|youtube\s+tab)$", low):
+        return {"skill": "close_tab", "args": {"target": "youtube"}}
 
     m_close_win = re.match(
         r"^(?:close|exit|quit)(?:\s+(?:the\s+|this\s+|that\s+|current\s+|open\s+)?)?(?:(?P<target>.+?)(?:\s+window|\s+app)?|window|app)(?:\s+(?:now|please|right\s+now))?$",
@@ -640,6 +679,16 @@ def _parse_rules_os_skill(raw_goal: str) -> dict[str, Any] | None:
             "args": {"delta": -0.25, "target": "youtube" if "youtube" in low else ""},
         }
 
+    # Explicit "open YouTube on my desktop" / "open YouTube desktop app" -> focus standalone YouTube app window
+    m_desk_app = re.match(
+        r"^(?:open|launch|focus|switch\s+to|show|go\s+to)\s+(?:the\s+|my\s+)?(?P<app>youtube|spotify|whatsapp(?:\s+beta)?|discord|telegram|slack)(?:\s+app)?\s+(?:on|in|from)\s+(?:my\s+|the\s+)?desktop(?:\s+app)?$|^(?:open|launch|focus|switch\s+to|show)\s+(?:the\s+|my\s+)?(?P<app2>youtube)\s+(?:desktop|app|desktop\s+app)$",
+        low,
+    )
+    if m_desk_app:
+        app_tgt = (m_desk_app.group("app") or m_desk_app.group("app2") or "").strip()
+        if app_tgt:
+            return {"skill": "focus_window", "args": {"target": app_tgt, "prefer_standalone": True}}
+
     m_focus = re.match(
         r"^(?:focus|switch\s+to|bring\s+up|select|choose|pick|switch\s+tab\s+to)\s+(?:the\s+|my\s+)?(?P<target>.+?)(?:\s+(?:window|app|tab|page))?$",
         low,
@@ -663,8 +712,14 @@ def _parse_rules_os_skill(raw_goal: str) -> dict[str, Any] | None:
         return {"skill": "volume_down", "args": {"steps": 3}}
     if re.match(r"^(?:mute|unmute|toggle\s+mute|mute\s+audio)$", low):
         return {"skill": "mute", "args": {}}
-    if re.match(r"^(?:play\s+pause|pause\s+media|resume\s+media|play\s+or\s+pause)$", low):
-        return {"skill": "play_pause", "args": {}}
+    if re.match(
+        r"^(?:play\s+pause|pause\s+media|resume\s+media|play\s+or\s+pause|"
+        r"(?:pause|resume|unpause)(?:\s+(?:it|this|that|the\s+video|video|playback|the\s+youtube\s+video|youtube))?|"
+        r"stop\s+(?:the\s+)?video|continue\s+playing|play\s+(?:it|the\s+video))$",
+        low,
+    ):
+        want_tgt = "youtube" if "youtube" in low else ""
+        return {"skill": "play_pause", "args": {"target": want_tgt, "verb": low.split()[0]}}
 
     m_del_sel = re.match(
         r"^(?:delete|remove|clear|erase)\s+(?:the\s+)?(?:selected|highlighted)(?:\s+text|\s+words?|\s+part|\s+portion)?(?:\s+(?:in|from)\s+(?:the\s+)?(?P<target>.+?))?$",
@@ -1239,10 +1294,15 @@ def execute_os_skill_sync(
 
     if skill == "focus_window":
         target = str(args.get("target") or "").strip()
-        win = _find_matching_window(target, exclude_veritas=False)
+        prefer_standalone = bool(args.get("prefer_standalone"))
+        win = _find_standalone_app_window(target) if prefer_standalone else None
+        if win is None:
+            win = _find_matching_window(target, exclude_veritas=False)
         if win and win.get("hwnd"):
             skydive_win32.window_show_command("focus", hwnd=int(win["hwnd"]))
             return {"ok": True, "action": "window_focus", "summary": f"Focused {win.get('title', target)}.", "meta": win}
+        if prefer_standalone:
+            return {"ok": False, "action": "window_focus", "summary": f"No standalone desktop {target} window is currently open.", "meta": {}}
         return {"ok": False, "action": "window_focus", "summary": f"Window {target!r} not found.", "meta": {}}
 
     if skill == "switch_window":
@@ -1250,14 +1310,57 @@ def execute_os_skill_sync(
         return {"ok": True, "action": "hotkey", "summary": "Switched to previous window.", "meta": {}}
 
     if skill == "close_tab":
+        want_tgt = str(args.get("target") or "").strip().lower()
         win = _pick_non_veritas_foreground_or_browser()
+        if want_tgt and win and want_tgt not in str(win.get("title") or "").lower():
+            # Look for a browser window currently displaying the requested video/site tab before closing
+            for cand in skydive_perception.list_open_windows_sync(limit=20):
+                cp = str(cand.get("process") or "").lower()
+                ct = str(cand.get("title") or "").lower()
+                if cp in _BROWSER_PROC_SET and want_tgt in ct and not _is_veritas_ui_window(ct, cp):
+                    win = cand
+                    break
         if win and win.get("hwnd") and str(win.get("process") or "").lower() in _BROWSER_PROC_SET:
             skydive_win32.window_show_command("focus", hwnd=int(win["hwnd"]))
         skydive_win32.send_hotkey(["ctrl", "w"])
-        return {"ok": True, "action": "hotkey", "summary": "Closed current tab (Ctrl+W).", "meta": {}}
+        lbl = str((win or {}).get("title") or "active tab")[:48]
+        return {"ok": True, "action": "hotkey", "summary": f"Closed tab ({lbl}).", "meta": {"hwnd": int((win or {}).get("hwnd") or 0)}}
 
     if skill == "close_window":
         target = str(args.get("target") or "").strip()
+        target_low = target.lower()
+        # Smart YouTube disambiguation: if the active/foreground window is a browser tab on YouTube,
+        # close that YouTube tab (Ctrl+W) instead of killing a paused desktop YouTube app in the background!
+        if target_low in ("youtube", "youtube video", "youtube tab"):
+            fg = skydive_win32.get_foreground_window_info()
+            fg_proc = str(fg.get("process_name") or "").lower()
+            fg_title = str(fg.get("title") or "")
+            if fg.get("hwnd") and fg_proc in _BROWSER_PROC_SET and "youtube" in fg_title.lower():
+                is_pwa = not any(
+                    suf in fg_title.lower()
+                    for suf in ("- microsoft edge", "- google chrome", "- mozilla firefox", "- brave", "— microsoft edge", "— google chrome")
+                )
+                if not is_pwa:
+                    skydive_win32.send_hotkey(["ctrl", "w"])
+                    return {"ok": True, "action": "hotkey", "summary": f"Closed YouTube tab ({fg_title[:48]}).", "meta": {"hwnd": int(fg["hwnd"])}}
+            # Also prefer a non-minimized browser window whose active tab title contains YouTube over a minimized PWA
+            vis_browser_yt = None
+            for cand in skydive_perception.list_open_windows_sync(limit=20):
+                cp = str(cand.get("process") or "").lower()
+                ct = str(cand.get("title") or "")
+                ctl = ct.lower()
+                if not cand.get("minimized") and cp in _BROWSER_PROC_SET and "youtube" in ctl and not _is_veritas_ui_window(ctl, cp):
+                    is_pwa = not any(
+                        suf in ctl
+                        for suf in ("- microsoft edge", "- google chrome", "- mozilla firefox", "- brave", "— microsoft edge", "— google chrome")
+                    )
+                    if not is_pwa:
+                        vis_browser_yt = cand
+                        break
+            if vis_browser_yt is not None and not (fg.get("hwnd") and "youtube" in fg_title.lower()):
+                skydive_win32.window_show_command("focus", hwnd=int(vis_browser_yt["hwnd"]))
+                skydive_win32.send_hotkey(["ctrl", "w"])
+                return {"ok": True, "action": "hotkey", "summary": f"Closed active YouTube tab ({str(vis_browser_yt.get('title') or '')[:48]}).", "meta": {"hwnd": int(vis_browser_yt["hwnd"])}}
         win = _find_matching_window(target, exclude_veritas=True) if target else _pick_non_veritas_foreground_or_browser()
         if target and (not win or not win.get("hwnd")):
             return {"ok": False, "action": "close_window", "summary": f"No open window matched '{target}'.", "meta": {}}
@@ -1459,9 +1562,34 @@ def execute_os_skill_sync(
             skydive_win32.press_key(key)
         return {"ok": True, "action": "press_key", "summary": f"{'Raised' if skill == 'volume_up' else 'Lowered'} system volume.", "meta": {}}
 
-    if skill in ("mute", "play_pause"):
-        skydive_win32.press_key(skill)
-        return {"ok": True, "action": "press_key", "summary": "Toggled system mute." if skill == "mute" else "Toggled media play/pause.", "meta": {}}
+    if skill == "mute":
+        skydive_win32.press_key("mute")
+        return {"ok": True, "action": "press_key", "summary": "Toggled system mute.", "meta": {}}
+
+    if skill == "play_pause":
+        tgt = str(args.get("target") or "").strip().lower()
+        verb = str(args.get("verb") or "toggle").strip().lower()
+        fg = skydive_win32.get_foreground_window_info()
+        fg_title = str(fg.get("title") or "")
+        fg_low = fg_title.lower()
+        win = None
+        if tgt:
+            win = _find_matching_window(tgt, exclude_veritas=True)
+        elif any(k in fg_low for k in ("youtube", "netflix", "hotstar", "prime video", "vlc", "media player")):
+            win = fg
+        else:
+            win = _find_matching_window("youtube", exclude_veritas=True)
+        if win and win.get("hwnd") and "youtube" in str(win.get("title") or "").lower():
+            skydive_win32.window_show_command("focus", hwnd=int(win["hwnd"]))
+            time.sleep(0.06)
+            skydive_win32.press_key("k")
+            lbl = str(win.get("title") or "YouTube")[:42]
+            action_word = "Paused/toggled" if "pause" in verb else "Toggled"
+            return {"ok": True, "action": "press_key", "summary": f"{action_word} YouTube playback ({lbl}) via 'K'.", "meta": {"hwnd": int(win["hwnd"]), "key": "k"}}
+        if win and win.get("hwnd"):
+            skydive_win32.window_show_command("focus", hwnd=int(win["hwnd"]))
+        skydive_win32.press_key("play_pause")
+        return {"ok": True, "action": "press_key", "summary": "Sent media play/pause key.", "meta": {}}
 
     if skill == "find_text":
         skydive_win32.send_hotkey(["ctrl", "f"])
