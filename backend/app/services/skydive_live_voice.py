@@ -29,6 +29,11 @@ from app.services.skydive_engine import (
 logger = logging.getLogger(__name__)
 
 _ALLOWED_LIVE_VOICES = frozenset({"Puck", "Kore", "Aoede", "Charon", "Fenrir"})
+_LIVE_CACHE_KEY_PREFIX = ""
+_cached_live_profile_idx: int | None = None
+_dead_live_models_until: dict[str, float] = {}
+_LIVE_CONNECT_TIMEOUT_SEC = 4.0
+_DEAD_MODEL_COOLDOWN_SEC = 600.0
 
 _SYSTEM_PROMPT = (
     "You are VERITAS Skydive Voice Pilot — a warm, attentive, interactive voice companion who sees the user's Windows screen live in real time. "
@@ -55,10 +60,10 @@ _SYSTEM_PROMPT = (
     "When a pending action appears, describe the action and ask for a separate confirmation. Never simulate it "
     "by clicking Send, Comment or Call or pressing Enter. A tool launch is not a successful result. "
     "Only say what the returned summary verifies. If incomplete say it is still running. "
-    "CRITICAL WHATSAPP DRAFT & CONFIRM RULE: `trigger_skydive_desktop` ONLY types WhatsApp messages as a DRAFT (`Press Enter` is NEVER pressed automatically). "
-    "When a WhatsApp message draft is typed (`awaiting_whatsapp_confirm: True`), ALWAYS read back the exact drafted text and recipient clearly to the user and ask them to say 'confirm' to send (NEVER say you already sent it!). "
-    "If the user says 'type hi in WhatsApp chat' or 'write hello in WhatsApp', call `trigger_skydive_desktop` immediately with that exact phrasing so it focuses the WhatsApp compose box cleanly. "
-    "As soon as the user says 'confirm', 'yes confirm', 'send it', 'yes send', or 'go ahead', call `trigger_skydive_desktop(goal='confirm', mode='act')` IMMEDIATELY! If they say 'cancel' for a draft OR 'click Cancel on ... popup', call `trigger_skydive_desktop` immediately with that exact instruction. "
+    "WHATSAPP DIRECT SEND RULE: On the local desktop app, `trigger_skydive_desktop` verifies the exact recipient (smart-matching e.g. 'my mom' -> 'Mom' and 'ccns group' -> 'CCNS') and sends WhatsApp messages immediately without asking for confirmation (unless the user explicitly turned confirmation back on in Settings). "
+    "NEVER claim a message was sent unless `final_summary` confirms it! "
+    "If the user says 'type hi in WhatsApp chat' or 'write hello in WhatsApp', call `trigger_skydive_desktop` immediately with that exact phrasing. "
+    "If they say 'confirm' when a pending action DOES exist, call `trigger_skydive_desktop(goal='confirm', mode='act')`. If they say 'click Cancel on ... popup', call `trigger_skydive_desktop` immediately with that exact instruction. "
     "HONESTY RULE: ALWAYS check the returned `final_summary` from `trigger_skydive_desktop`! If `final_summary` says the screen did not change or no input/delivery confirmation occurred, report that failure honestly to the user — NEVER claim you clicked Cancel or sent a message unless `final_summary` confirms it! "
     "NEVER call `trigger_skydive_desktop` on pure greetings or casual remarks ('ok', 'thanks', 'cool', 'what do you see') unless an explicit action, RPS camera game, reminder, or confirm/cancel is requested. "
     "If the user says 'send msg to my mom' or 'send a message to my mom' without saying words to send, call `trigger_skydive_desktop` with 'Open WhatsApp Beta and open chat with Mom'. "
@@ -407,11 +412,22 @@ async def handle_skydive_live_websocket(websocket: WebSocket) -> None:
     from google import genai
     from google.genai import types
 
+    global _LIVE_CACHE_KEY_PREFIX, _cached_live_profile_idx
+    api_key = settings.gemini_api_key.strip()
+    key_sig = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
+    if key_sig != _LIVE_CACHE_KEY_PREFIX:
+        _LIVE_CACHE_KEY_PREFIX = key_sig
+        _cached_live_profile_idx = None
+        _dead_live_models_until.clear()
+
     client = genai.Client(
-        api_key=settings.gemini_api_key.strip(),
+        api_key=api_key,
         http_options={"api_version": "v1beta"},
     )
     candidates = _build_live_connect_candidates(types, selected_voice)
+    ordered_indices = list(range(len(candidates)))
+    if _cached_live_profile_idx is not None and 0 <= _cached_live_profile_idx < len(candidates):
+        ordered_indices = [_cached_live_profile_idx] + [i for i in ordered_indices if i != _cached_live_profile_idx]
 
     try:
         async with contextlib.AsyncExitStack() as stack:
@@ -419,19 +435,37 @@ async def handle_skydive_live_websocket(websocket: WebSocket) -> None:
             connected_model = ""
             connected_label = ""
             last_exc: Exception | None = None
+            failed_models_this_attempt: set[str] = set()
+            now_mono = time.monotonic()
 
-            for cand_model, cand_cfg, cand_label in candidates:
+            for idx in ordered_indices:
+                cand_model, cand_cfg, cand_label = candidates[idx]
+                if cand_model in failed_models_this_attempt:
+                    continue
+                if _dead_live_models_until.get(cand_model, 0.0) > now_mono:
+                    continue
                 try:
-                    live_session = await stack.enter_async_context(
-                        client.aio.live.connect(model=cand_model, config=cand_cfg)
+                    live_session = await asyncio.wait_for(
+                        stack.enter_async_context(
+                            client.aio.live.connect(model=cand_model, config=cand_cfg)
+                        ),
+                        timeout=_LIVE_CONNECT_TIMEOUT_SEC,
                     )
                     connected_model = cand_model
                     connected_label = cand_label
+                    _cached_live_profile_idx = idx
+                    _dead_live_models_until.pop(cand_model, None)
                     logger.info("Skydive Live Voice connected: %s", cand_label)
                     break
                 except Exception as exc:
                     last_exc = exc
+                    err_low = str(exc).lower()
                     logger.warning("Skydive Live connect attempt failed (%s): %s", cand_label, str(exc)[:220])
+                    if any(t in err_low for t in ("api_key_invalid", "invalid api key", "permission_denied", "401", "403", "unauthenticated")):
+                        break
+                    if any(t in err_low for t in ("404", "not found", "not_found", "not supported for bidi")):
+                        failed_models_this_attempt.add(cand_model)
+                        _dead_live_models_until[cand_model] = time.monotonic() + _DEAD_MODEL_COOLDOWN_SEC
 
             if live_session is None:
                 err_msg = str(last_exc or "Could not establish Gemini Live session.")

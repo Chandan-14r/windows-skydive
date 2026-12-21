@@ -1,5 +1,5 @@
 #define AppName "Windows Skydive"
-#define AppVersion "1.2.0"
+#define AppVersion "1.2.1"
 
 [Setup]
 AppId={{8E5F21B9-4D1B-4C7A-9B3C-2C8A7F4D1100}
@@ -17,7 +17,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 SetupIconFile=skydive.ico
-VersionInfoVersion=1.2.0.0
+VersionInfoVersion=1.2.1.0
 PrivilegesRequired=lowest
 CloseApplications=yes
 RestartApplications=no

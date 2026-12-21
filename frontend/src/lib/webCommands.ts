@@ -60,6 +60,16 @@ export function webAction(input: string) {
   }
   if (/^(?:what(?:'s| is) (?:the )?)?(?:time|date)(?: is it| today)?$/i.test(text))
     return { reply: new Date().toLocaleString() };
+  if (/\b(?:post|publish|share)\b/i.test(text) && /\b(?:reddit|instagram|insta|twitter|linkedin|facebook|threads|bluesky|youtube|social)\b/i.test(text) || /\btweet\b/i.test(text)) {
+    const clean = text.replace(/^(?:post|publish|share|tweet)\s+(?:to|on|in)?\s*(?:reddit|instagram|insta|twitter|x|linkedin|facebook|threads|bluesky|youtube|and|,|\s)+/i, "").replace(/^(?:about|saying)\s+/i, "").trim();
+    if (/\b(?:twitter|tweet|x)\b/i.test(text) && !/\breddit|instagram|linkedin\b/i.test(text)) {
+      return { url: "https://x.com/intent/tweet?text=" + encodeURIComponent(clean.slice(0, 280)), reply: "Open X composer with your draft in a new tab." };
+    }
+    if (/\breddit\b/i.test(text) && !/\btwitter|instagram|linkedin\b/i.test(text)) {
+      return { url: "https://www.reddit.com/submit?title=" + encodeURIComponent(clean.slice(0, 120)) + "&text=" + encodeURIComponent(clean), reply: "Open Reddit composer with your draft in a new tab." };
+    }
+    return { desktop: true, social: true, reply: "Open Social Studio (connect PC to auto-attach local photos/videos)." };
+  }
   const math = /^(?:(?:calculate|what is|compute) )?(-?\d+(?:\.\d+)?)\s*([+*/x×÷-])\s*(-?\d+(?:\.\d+)?)$/i.exec(text);
   if (math) {
     const a = Number(math[1]), b = Number(math[3]), op = math[2];

@@ -148,7 +148,7 @@ export function Connection() {
           }}
         >
           <p className="text-sm">
-            Open <strong>Web link</strong> in Windows Skydive v1.2.0 and choose <strong>Generate code</strong>. Enter it
+            Open <strong>Web link</strong> in Windows Skydive v1.2.1 and choose <strong>Generate code</strong>. Enter it
             here within 90 seconds.
           </p>
           <input

@@ -101,6 +101,42 @@ export interface SkydiveAppPack {
   actions: SkydiveAppPackAction[];
 }
 
+export interface SocialMediaItem {
+  id: string;
+  path: string;
+  name: string;
+  folder: string;
+  kind: "image" | "video";
+  size_bytes: number;
+  modified_at: string;
+  match_reason: string;
+}
+
+export interface SocialPostDraft {
+  platform: string;
+  display_name: string;
+  title: string;
+  body: string;
+  hashtags: string[];
+  subreddit: string;
+  character_limit: number;
+  character_count: number;
+  composer_url: string;
+  media_paths: string[];
+  media_note: string;
+}
+
+export interface SocialOrganizeResponse {
+  ok: boolean;
+  topic: string;
+  provider: string;
+  model: string;
+  latency_ms: number;
+  drafts: SocialPostDraft[];
+  selected_media: SocialMediaItem[];
+  suggested_media: SocialMediaItem[];
+}
+
 export interface SkydiveStatusResponse {
   ready: boolean;
   gemini_configured: boolean;

@@ -5,6 +5,26 @@ import re
 from urllib.parse import parse_qs, urlsplit
 
 
+def clean_contact_query(raw: str) -> str:
+    """Normalize conversational WhatsApp contact references:
+    'my mom' -> 'mom', 'ccns group' -> 'ccns', 'the CCNS group chat' -> 'CCNS'.
+    """
+    cleaned = " ".join(str(raw or "").strip().strip("\"'“”").split())
+    if not cleaned:
+        return ""
+    if cleaned.casefold() in ("myself", "me", "self"):
+        return cleaned
+    cleaned = re.sub(r"^(?:my|the|a|an)\s+", "", cleaned, flags=re.I).strip()
+    cleaned = re.sub(
+        r"\s+(?:group\s+chat|whatsapp\s+group|wa\s+group|group|chat|contact|conversation|channel|dm)$",
+        "",
+        cleaned,
+        flags=re.I,
+    ).strip()
+    cleaned = re.sub(r"^(?:the|my)\s+", "", cleaned, flags=re.I).strip()
+    return cleaned or " ".join(str(raw or "").strip().split())
+
+
 def parse_social(text: str, *, whatsapp_active: bool = False) -> dict | None:
     text = re.sub(r"^(?:(?:and then|and|now|next|then|also)[, ]+)+", "", text, flags=re.I)
     wa = r"whats[ '’]?app(?: beta)?"
@@ -12,35 +32,53 @@ def parse_social(text: str, *, whatsapp_active: bool = False) -> dict | None:
     end = rf"(?: (?:in|on|via|using) {wa})?"
     call = re.fullmatch(start + r"(?:(?:make|start|place) (?:a )?)?(?:(video|voice|audio) )?call (?:to )?(.+?)" + end + r"[.!?]*", text, re.I)
     if call:
-        name = call[2].strip()
+        name = clean_contact_query(call[2].strip())
         if re.search(r"\b(?:and|then|or|via|on|using|in|somebody|someone|them|him|her|me|back)\b", name, re.I):
             return {"kind": "social_unclear", "reason": "Say one full WhatsApp contact name, for example 'Call Alex Chen'."}
         return {"kind": "whatsapp_call", "contact": name, "message": "",
                 "call": "video" if (call[1] or "").lower() == "video" else "voice"}
     explicit = re.search(rf"\b{wa}\b", text, re.I)
     if explicit or whatsapp_active:
+        # Handle "open and send msg to ccns group" / "open and send msg to ccns group saying hi"
+        open_and_send = re.fullmatch(
+            start + r"open(?: (?:the )?(?:chat|group))?(?:,? and|,)? (?:send|type|write|draft) (?:(?:a |the )?(?:msg|message|text) )?to (.+?)"
+            + end + r"(?:(?: saying | that says |: )(.+))?[.!?]*",
+            text,
+            re.I,
+        )
+        if open_and_send and not re.search(rf"\b{wa}\b", open_and_send[1], re.I):
+            msg_body = (open_and_send[2] or "").strip()
+            return {
+                "kind": "whatsapp_send",
+                "contact": clean_contact_query(open_and_send[1]),
+                "message": msg_body,
+            }
         # Bind the destination before considering a generic "type in app" action.
         addressed = re.fullmatch(
             start + r"(?:type|write|draft|send|enter) (.+?) (?:in|into|on) (?:the )?"
-            + rf"(?:{wa} )?(?:chat|conversation) (?:with|for) (.+?)" + end + r"[.!?]*", text, re.I)
+            + rf"(?:{wa} )?(?:chat|conversation|group) (?:with|for) (.+?)" + end + r"[.!?]*", text, re.I)
         if addressed:
-            return {"kind": "whatsapp_send", "contact": addressed[2], "message": addressed[1]}
-        lookup = re.fullmatch(start + r"(?:search(?: for)?|find|open (?:the )?chat (?:with|for)) (.+?)" + end + r"[.!?]*", text, re.I)
+            return {"kind": "whatsapp_send", "contact": clean_contact_query(addressed[2]), "message": addressed[1]}
+        lookup = re.fullmatch(start + r"(?:search(?: for)?|find|open (?:the )?(?:chat|group) (?:with|for)) (.+?)" + end + r"[.!?]*", text, re.I)
         if lookup and not re.search(rf"\b{wa}\b", lookup[1], re.I) and not re.search(r"\b(?:and|then|send|type|write|message)\b|,", lookup[1], re.I):
-            return {"kind": "whatsapp_send", "contact": lookup[1], "message": ""}
-        search = re.fullmatch(start + r"(?:search(?: for)?|find|open(?: (?:the )?chat with)?|(?:click|tap)(?: on)? (?:the )?chat (?:with|for)) (.+?)" + end
+            return {"kind": "whatsapp_send", "contact": clean_contact_query(lookup[1]), "message": ""}
+        search = re.fullmatch(start + r"(?:search(?: for)?|find|open(?: (?:the )?(?:chat|group) with)?|(?:click|tap)(?: on)? (?:the )?(?:chat|group) (?:with|for)) (.+?)" + end
                               + r"(?:,? (?:and then|and|then) |, )(?:send|type|write|draft|message) (.+?)" + end, text, re.I)
         message = re.fullmatch(start + r"(?:(?:draft|send|write) (?:a |the )?(?:msg|message|text) (?:to|for)|message|text) (.+?)"
                                + end + r"(?: saying | that says |: |, )(.+?)" + end, text, re.I)
-        match = search or message
-        if match and not re.search(rf"\b{wa}\b", match[1], re.I):
+        match = (
+            search if (search and not re.search(rf"\b{wa}\b", search[1], re.I))
+            else message if (message and not re.search(rf"\b{wa}\b", message[1], re.I))
+            else None
+        )
+        if match:
             body = re.sub(r"^(?:(?:a|the) )?(?:msg|message|text)(?: saying| that says)?[: ]+", "", match[2], flags=re.I)
             body = re.sub(r"^(?:him|her|them) (?:a |the )?(?:msg|message|text)(?: saying| that says)?[: ]+", "", body, flags=re.I)
-            return {"kind": "whatsapp_send", "contact": match[1], "message": body}
+            return {"kind": "whatsapp_send", "contact": clean_contact_query(match[1]), "message": body}
         addressed = re.fullmatch(start + r'(?:send|type|write|draft|dm) ("[^"]+"|“[^”]+”|.+?) to (.+?)'
                                  + end + r"[.!?]*", text, re.I)
         if addressed and not re.search(rf"\b{wa}\b", addressed[2], re.I):
-            return {"kind": "whatsapp_send", "contact": addressed[2], "message": addressed[1]}
+            return {"kind": "whatsapp_send", "contact": clean_contact_query(addressed[2]), "message": addressed[1]}
         if re.fullmatch(start + r"send (?:it )?to .+", text, re.I):
             return {"kind": "social_unclear", "reason": "Please specify both the exact message and the new contact."}
     youtube = re.search(r"\byou ?tube\b", text, re.I)
@@ -93,7 +131,35 @@ def same_name(name, requested):
         return False
     if requested.casefold() in ("myself", "me", "self"):
         return name.casefold().endswith("(you)")
-    return name.strip().casefold() == requested.strip().casefold()
+    n_raw = name.strip().casefold()
+    r_raw = requested.strip().casefold()
+    if n_raw == r_raw:
+        return True
+    # Normalized conversational match: "CCNS" <-> "ccns group", "Mom" <-> "my mom"
+    n_clean = clean_contact_query(name).casefold()
+    r_clean = clean_contact_query(requested).casefold()
+    if n_clean and r_clean and n_clean == r_clean:
+        return True
+    return False
+
+
+def _fuzzy_contact_score(candidate: str, requested: str) -> float:
+    cand = clean_contact_query(candidate).casefold()
+    req = clean_contact_query(requested).casefold()
+    if not cand or not req:
+        return 0.0
+    if cand == req:
+        return 100.0
+    # Never fuzzy-match short names like "Mom" vs "Mommy" or prefix pairs like "Alex" vs "Alex Chen"
+    if len(cand) < 5 or len(req) < 5:
+        return 0.0
+    if cand.split() and req.split() and cand.split()[0] == req.split()[0] and len(cand.split()) != len(req.split()):
+        return 0.0
+    try:
+        from rapidfuzz import fuzz
+        return float(fuzz.ratio(cand, req))
+    except Exception:
+        return 0.0
 
 
 def possible_viewer(items):
@@ -119,6 +185,7 @@ def viewer_close(items):
 
 def contact_row(items, contact, search=None):
     hits = []
+    candidates = []
     search = search or search_edit(items)
     for item in items:
         if item.get("source") != "foreground" or not item.get("enabled", True) or item["control_type"] not in ("button", "listitem", "dataitem"):
@@ -127,6 +194,7 @@ def contact_row(items, contact, search=None):
             continue
         name = re.sub(r"^\d+ unread messages? ", "", item["name"], flags=re.I)
         head = re.split(r", |\n|\s+\d{1,2}:\d{2}\s*(?:AM|PM)?\b", name, 1, flags=re.I)[0]
+        candidates.append((item, head if item["control_type"] == "dataitem" else name))
         if same_name(name, contact) or (item["control_type"] == "dataitem" and same_name(head, contact)):
             hits.append(item)
     # The same contact can be exposed as a data row and its inner button.
@@ -136,7 +204,20 @@ def contact_row(items, contact, search=None):
         bounds = row.get("norm_bounds")
         if bounds and bounds[0] <= button["norm_x"] <= bounds[2] and bounds[1] <= button["norm_y"] <= bounds[3]:
             return row
-    return hits[0] if len(hits) == 1 else None
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        return None
+    # High-confidence unique fuzzy fallback (e.g. minor typos or "ccns group" -> "CCNS")
+    scored = sorted(
+        ((_fuzzy_contact_score(lbl, contact), it) for it, lbl in candidates),
+        key=lambda pair: pair[0],
+        reverse=True,
+    )
+    if scored and scored[0][0] >= 86.0:
+        if len(scored) == 1 or (scored[0][0] - scored[1][0]) >= 10.0:
+            return scored[0][1]
+    return None
 
 
 def search_edit(items):

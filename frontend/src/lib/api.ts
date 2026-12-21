@@ -40,6 +40,20 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getSkydiveStatus: () => requestJson<SkydiveStatusResponse>("/skydive/status"),
+  transcribeVoice: async (wavBlob: Blob): Promise<{ transcript?: string; provider?: string }> => {
+    const res = await desktopFetch(`${API_BASE}/skydive/voice/transcribe`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "audio/wav" },
+      body: wavBlob,
+    });
+    if (!res.ok) {
+      const err = new Error(`API ${res.status}: ${await res.text().catch(() => res.statusText)}`) as Error & { status?: number };
+      err.status = res.status;
+      throw err;
+    }
+    return res.json() as Promise<{ transcript?: string; provider?: string }>;
+  },
   getPendingAction: () => requestJson<{ draft: WhatsAppDraftItem | null }>("/skydive/whatsapp-draft"),
   getSkydiveCatalog: () => requestJson<SkydiveCatalogResponse>("/skydive/catalog"),
   startSkydiveSession: (payload: {
@@ -142,6 +156,18 @@ export const api = {
       body: JSON.stringify({ round_id, image_b64 }),
     }),
   getSkydiveSetup: () => requestJson<SkydiveSetupResponse>("/skydive/setup"),
+  getOverlayHotkey: () =>
+    requestJson<{ hotkey: string; hotkey_active: boolean; hotkey_error: string; configured: string }>(
+      "/skydive/overlay/hotkey"
+    ),
+  setOverlayHotkey: (hotkey: string) =>
+    requestJson<{ hotkey: string; hotkey_active: boolean; hotkey_error: string; configured: string }>(
+      "/skydive/overlay/hotkey",
+      {
+        method: "POST",
+        body: JSON.stringify({ hotkey }),
+      }
+    ),
   saveSkydiveSetupKeys: (payload: {
     gemini_api_key?: string;
     openai_api_key?: string;
@@ -166,5 +192,62 @@ export const api = {
   deleteSkydiveAppPack: (packId: string) =>
     requestJson<{ deleted: boolean; id: string }>(`/skydive/app-packs/${encodeURIComponent(packId)}`, {
       method: "DELETE",
+    }),
+  searchSocialMedia: (params: { query?: string; kind?: "any" | "image" | "video"; folder?: string; limit?: number } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.query) qs.set("query", params.query);
+    if (params.kind) qs.set("kind", params.kind);
+    if (params.folder) qs.set("folder", params.folder);
+    if (params.limit) qs.set("limit", String(params.limit));
+    return requestJson<{ items: import("./types").SocialMediaItem[]; count: number }>(
+      `/skydive/social/media?${qs.toString()}`
+    );
+  },
+  getSocialMediaPreviewUrl: (path: string) =>
+    `${API_BASE}/skydive/social/media-preview?path=${encodeURIComponent(path)}`,
+  organizeSocialPosts: (payload: {
+    topic: string;
+    platforms: string[];
+    subreddit?: string;
+    tone?: string;
+    media_wanted?: boolean;
+    media_kind?: "any" | "image" | "video";
+    folder_hint?: string;
+    media_query?: string;
+    media_count?: number;
+    media_paths?: string[];
+    provider?: string;
+    model?: string;
+  }) =>
+    requestJson<import("./types").SocialOrganizeResponse>("/skydive/social/organize", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  prepareSocialPost: (payload: {
+    platform: string;
+    title: string;
+    body: string;
+    subreddit?: string;
+    media_paths?: string[];
+    open_browser?: boolean;
+    copy_mode?: "auto" | "text" | "media";
+  }) =>
+    requestJson<{
+      ok: boolean;
+      platform: string;
+      display_name: string;
+      composer_url: string;
+      opened_browser: boolean;
+      clipboard_status: string;
+      staged_media: string[];
+      note: string;
+    }>("/skydive/social/prepare", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  copySocialMedia: (media_paths: string[]) =>
+    requestJson<{ ok: boolean; copied: number; files?: string[]; error?: string }>("/skydive/social/copy-media", {
+      method: "POST",
+      body: JSON.stringify({ media_paths }),
     }),
 };

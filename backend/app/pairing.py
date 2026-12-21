@@ -13,7 +13,7 @@ SITE = "https://windows-skydive.vercel.app"
 BASE = "/api/skydive"
 router = APIRouter(prefix=BASE)
 READ = re.compile(r"/(?:pair-ping|status|whatsapp-draft|catalog|app-packs|sessions(?:/[\w-]+(?:/events)?)?)")
-WRITE = re.compile(r"/(?:pair|disconnect|voice/intent|sessions|sessions/[\w-]+/(?:confirm|verify-receipt)|abort|whatsapp-draft/confirm)")
+WRITE = re.compile(r"/(?:pair|disconnect|voice/(?:intent|transcribe)|sessions|sessions/[\w-]+/(?:confirm|verify-receipt)|abort|whatsapp-draft/confirm)")
 LOCAL = re.compile(r"http://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?")
 HOST = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\]|testserver)(?::\d+)?")
 
@@ -71,7 +71,7 @@ async def issue_code(request: Request):
 @router.get("/pair-ping")
 async def pair_ping():
     """Public loopback reachability probe so Connected Mode detects offline vs blocked vs wrong code."""
-    return {"ok": True, "app": "windows-skydive", "version": "1.2.0"}
+    return {"ok": True, "app": "windows-skydive", "version": "1.2.1"}
 
 
 @router.get("/pair-state")

@@ -3,6 +3,7 @@ import { CheckCircle2, ExternalLink, KeyRound, Loader2, Server, Sparkles, X } fr
 import { useEffect, useState } from "react";
 import { api } from "../../lib/api";
 import type { AiProviderChoice, SkydiveSetupResponse } from "../../lib/types";
+import { HotkeyRecorder } from "./HotkeyRecorder";
 
 interface ApiKeySetupModalProps {
   open: boolean;
@@ -66,13 +67,6 @@ const PROVIDER_PRESETS: ProviderPreset[] = [
     suggestedModel: "llama3.2",
     localNoKey: true,
   },
-];
-
-const HOTKEY_OPTIONS = [
-  { value: "alt+space", label: "Alt + Space (default)" },
-  { value: "ctrl+shift+space", label: "Ctrl + Shift + Space" },
-  { value: "ctrl+alt+space", label: "Ctrl + Alt + Space" },
-  { value: "none", label: "Disabled (none)" },
 ];
 
 export function ApiKeySetupModal({ open, onClose, setup, onSaved }: ApiKeySetupModalProps) {
@@ -298,21 +292,14 @@ export function ApiKeySetupModal({ open, onClose, setup, onSaved }: ApiKeySetupM
                   </select>
                 </div>
                 <div>
-                  <label htmlFor="sd-overlay-hotkey" className="block text-[11px] font-mono text-slate-300 mb-1">
+                  <span className="block text-[11px] font-mono text-slate-300 mb-1">
                     SKYDIVE_OVERLAY_HOTKEY
-                  </label>
-                  <select
-                    id="sd-overlay-hotkey"
-                    value={HOTKEY_OPTIONS.some((o) => o.value === overlayHotkey) ? overlayHotkey : "alt+space"}
-                    onChange={(e) => setOverlayHotkey(e.target.value)}
-                    className="w-full rounded-xl border border-white/12 bg-[#07090e] px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
-                  >
-                    {HOTKEY_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                  </span>
+                  <HotkeyRecorder
+                    value={overlayHotkey}
+                    onChange={setOverlayHotkey}
+                    compact={true}
+                  />
                 </div>
               </div>
 

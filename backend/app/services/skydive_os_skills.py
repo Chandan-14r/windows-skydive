@@ -26,6 +26,12 @@ logger = logging.getLogger(__name__)
 
 _LAST_SCREENSHOT_PATH: Path | None = None
 _active_reminder_timers: list[threading.Timer] = []
+_last_playback_speed: dict[int, float] = {}
+_VALID_PLAYBACK_SPEEDS: tuple[float, ...] = (0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
+
+
+def _snap_playback_speed(val: float) -> float:
+    return min(_VALID_PLAYBACK_SPEEDS, key=lambda s: abs(s - val))
 
 
 def _schedule_veritas_reminder(minutes: float, label: str) -> dict[str, Any]:
@@ -575,12 +581,77 @@ def _parse_rules_os_skill(raw_goal: str) -> dict[str, Any] | None:
     if re.match(r"^(?:go\s+)?forward(?:\s+(?:page|to\s+(?:the\s+)?next\s+page))?$", low):
         return {"skill": "go_forward", "args": {}}
 
-    m_focus = re.match(r"^(?:focus|switch\s+to|bring\s+up)\s+(?:the\s+)?(?P<target>.+?)(?:\s+window)?$", low)
+    # --- 6b. Video / YouTube Playback Speed Control (NEVER clicks another video link) ---
+    m_speed_num = (
+        re.search(
+            r"\b(?:play|watch|set|change|make|run|put)\b.{0,32}?\b(?:at|in|to)\s+(?P<spd>\d+(?:\.\d+)?)\s*x?(?:\s*speed|\s*playback\s*speed)?\b",
+            low,
+        )
+        or re.match(
+            r"^(?:(?:youtube|video|playback)\s+)?speed\s*(?:to|at|=|:)?\s*(?P<spd>\d+(?:\.\d+)?)\s*x?$",
+            low,
+        )
+        or re.match(r"^(?P<spd>\d+(?:\.\d+)?)\s*x\s*(?:speed|playback)?$", low)
+    )
+    if m_speed_num and (
+        "speed" in low
+        or "video" in low
+        or "youtube" in low
+        or "playback" in low
+        or re.search(r"\d+(?:\.\d+)?\s*x\b", low)
+    ):
+        try:
+            spd_val = float(m_speed_num.group("spd"))
+            if 0.1 <= spd_val <= 4.0:
+                return {
+                    "skill": "playback_speed",
+                    "args": {
+                        "speed": _snap_playback_speed(spd_val),
+                        "target": "youtube" if "youtube" in low else "",
+                    },
+                }
+        except ValueError:
+            pass
+
+    if re.match(
+        r"^(?:(?:set|reset|change|play|watch)\s+(?:the\s+|this\s+)?(?:video|youtube|playback)?\s*(?:at|to|in)?\s*)?(?:normal|default|regular)\s+(?:playback\s+)?speed$",
+        low,
+    ) or re.match(r"^reset\s+(?:the\s+)?(?:video|playback)\s+speed$", low):
+        return {
+            "skill": "playback_speed",
+            "args": {"speed": 1.0, "target": "youtube" if "youtube" in low else ""},
+        }
+
+    if re.match(
+        r"^(?:speed\s+up|play\s+faster|faster|increase\s+(?:the\s+)?(?:video\s+|playback\s+)?speed)(?:\s+(?:the\s+|this\s+)?(?:video|youtube))?$",
+        low,
+    ):
+        return {
+            "skill": "playback_speed",
+            "args": {"delta": 0.25, "target": "youtube" if "youtube" in low else ""},
+        }
+
+    if re.match(
+        r"^(?:slow\s+down|play\s+slower|slower|decrease\s+(?:the\s+)?(?:video\s+|playback\s+)?speed)(?:\s+(?:the\s+|this\s+)?(?:video|youtube))?$",
+        low,
+    ):
+        return {
+            "skill": "playback_speed",
+            "args": {"delta": -0.25, "target": "youtube" if "youtube" in low else ""},
+        }
+
+    m_focus = re.match(
+        r"^(?:focus|switch\s+to|bring\s+up|select|choose|pick|switch\s+tab\s+to)\s+(?:the\s+|my\s+)?(?P<target>.+?)(?:\s+(?:window|app|tab|page))?$",
+        low,
+    )
     if m_focus:
         tgt = m_focus.group("target").strip()
         if tgt in ("next window", "other window", "window"):
             return {"skill": "switch_window", "args": {}}
         if _find_matching_window(tgt, exclude_veritas=False) is not None:
+            return {"skill": "focus_window", "args": {"target": tgt}}
+        # For explicit app/tab names like "select youtube" or "choose whatsapp", let focus_window handle smart messaging
+        if re.fullmatch(r"(?:youtube|whatsapp(?:\s+beta)?|chrome|google\s+chrome|edge|microsoft\s+edge|vs\s*code|vscode|spotify|discord|gmail|github|notepad|calculator)", tgt):
             return {"skill": "focus_window", "args": {"target": tgt}}
     if re.match(r"^(?:alt\s+tab|switch\s+window|next\s+window)$", low):
         return {"skill": "switch_window", "args": {}}
@@ -690,6 +761,7 @@ _ALLOWED_OLLAMA_SKILLS = frozenset(
         "volume_down",
         "mute",
         "play_pause",
+        "playback_speed",
         "copy",
         "select_all",
     }
@@ -923,6 +995,114 @@ def execute_os_skill_sync(
                 skydive_win32.window_show_command("focus", hwnd=int(win["hwnd"]))
         skydive_win32.send_hotkey(["ctrl", "end"])
         return {"ok": True, "action": "hotkey", "summary": "Moved cursor to the very end (Ctrl+End).", "meta": {"keys": ["ctrl", "end"]}}
+
+    if skill == "playback_speed":
+        tgt = str(args.get("target") or "").strip()
+        win = (
+            (_find_matching_window(tgt, exclude_veritas=True) if tgt else None)
+            or _find_matching_window("youtube", exclude_veritas=True)
+            or _pick_non_veritas_foreground_or_browser()
+        )
+        hwnd = int(win.get("hwnd") or 0) if win else 0
+        if hwnd:
+            skydive_win32.window_show_command("focus", hwnd=hwnd)
+            time.sleep(0.08)
+        title = str((win or {}).get("title") or "active browser window")
+
+        delta = args.get("delta")
+        if delta is not None:
+            step_delta = float(delta)
+            keys = ["shift", "."] if step_delta > 0 else ["shift", ","]
+            skydive_win32.send_hotkey(keys)
+            cur = _last_playback_speed.get(hwnd, 1.0)
+            nxt = _snap_playback_speed(cur + step_delta)
+            _last_playback_speed[hwnd] = nxt
+            return {
+                "ok": True,
+                "action": "hotkey",
+                "summary": f"{'Increased' if step_delta > 0 else 'Decreased'} playback speed on {title[:40]} ({nxt:g}x via Shift+{'>' if step_delta > 0 else '<'}).",
+                "meta": {"speed": nxt, "delta": step_delta, "keys": keys, "hwnd": hwnd},
+            }
+
+        target_speed = _snap_playback_speed(float(args.get("speed") or 1.0))
+        target_label = "Normal" if target_speed == 1.0 else f"{target_speed:g}"
+        sw, sh = skydive_perception._get_screen_metrics()
+
+        # 1. Try exact YouTube UIA player Settings -> Playback speed -> <speed> (never clicks any video link!)
+        try:
+            uia = skydive_perception.capture_uia_controls_sync(max_items=60, timeout_sec=0.5)
+            gear_btn = next(
+                (
+                    c for c in uia
+                    if c.get("source") != "taskbar"
+                    and str(c.get("control_type") or "").lower() == "button"
+                    and str(c.get("name") or "").strip().lower() == "settings"
+                    and int(c.get("norm_y") or 0) >= 350
+                ),
+                None,
+            )
+            if gear_btn is not None:
+                gx = max(4, min(sw - 5, int(round(int(gear_btn["norm_x"]) / 1000.0 * sw))))
+                gy = max(4, min(sh - 5, int(round(int(gear_btn["norm_y"]) / 1000.0 * sh))))
+                skydive_win32.click_mouse(gx, gy, button="left", clicks=1, duration=0.0)
+                time.sleep(0.18)
+                uia2 = skydive_perception.capture_uia_controls_sync(max_items=60, timeout_sec=0.45)
+                speed_row = next(
+                    (c for c in uia2 if "playback speed" in str(c.get("name") or "").lower()),
+                    None,
+                )
+                if speed_row is not None:
+                    sx = max(4, min(sw - 5, int(round(int(speed_row["norm_x"]) / 1000.0 * sw))))
+                    sy = max(4, min(sh - 5, int(round(int(speed_row["norm_y"]) / 1000.0 * sh))))
+                    skydive_win32.click_mouse(sx, sy, button="left", clicks=1, duration=0.0)
+                    time.sleep(0.18)
+                    uia3 = skydive_perception.capture_uia_controls_sync(max_items=60, timeout_sec=0.45)
+                    opt = next(
+                        (
+                            c for c in uia3
+                            if str(c.get("name") or "").strip().lower() in (
+                                target_label.lower(),
+                                f"{target_speed:g}x",
+                                f"{target_speed:.2f}".rstrip("0").rstrip("."),
+                            )
+                        ),
+                        None,
+                    )
+                    if opt is not None:
+                        ox = max(4, min(sw - 5, int(round(int(opt["norm_x"]) / 1000.0 * sw))))
+                        oy = max(4, min(sh - 5, int(round(int(opt["norm_y"]) / 1000.0 * sh))))
+                        skydive_win32.click_mouse(ox, oy, button="left", clicks=1, duration=0.0)
+                        time.sleep(0.06)
+                        skydive_win32.press_key("esc")
+                        _last_playback_speed[hwnd] = target_speed
+                        return {
+                            "ok": True,
+                            "action": "playback_speed",
+                            "summary": f"Set playback speed to {target_speed:g}x via YouTube player settings.",
+                            "meta": {"speed": target_speed, "method": "uia_menu", "hwnd": hwnd},
+                        }
+                skydive_win32.press_key("esc")
+        except Exception as exc:
+            logger.debug("YouTube UIA speed menu skipped: %s", exc)
+
+        # 2. Fast deterministic YouTube native hotkey fallback: Shift+> (+0.25x) / Shift+< (-0.25x)
+        current_speed = _last_playback_speed.get(hwnd, 1.0)
+        steps = int(round((target_speed - current_speed) / 0.25))
+        if steps != 0:
+            keys = ["shift", "."] if steps > 0 else ["shift", ","]
+            for _ in range(abs(steps)):
+                skydive_win32.send_hotkey(keys)
+                time.sleep(0.05)
+        _last_playback_speed[hwnd] = target_speed
+        return {
+            "ok": True,
+            "action": "playback_speed",
+            "summary": (
+                f"Set playback speed to {target_speed:g}x on {title[:40]} "
+                f"({abs(steps)}x Shift+{'>' if steps >= 0 else '<'})."
+            ),
+            "meta": {"speed": target_speed, "steps": steps, "method": "youtube_hotkey", "hwnd": hwnd},
+        }
 
     if skill == "fullscreen":
         is_video = bool(args.get("video_player"))

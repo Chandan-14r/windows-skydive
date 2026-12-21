@@ -556,10 +556,12 @@ def reconfigure_hotkey_if_running(hotkey_str: str | None) -> dict[str, Any]:
     parsed = parse_hotkey_spec(raw)
     canonical = parsed[2] if parsed is not None else "none"
 
+    with _state_lock:
+        overlay_registered = _show_cb is not None
     with _hotkey_lock:
         running = bool((_hotkey_thread is not None and _hotkey_thread.is_alive()) or _hotkey_active)
 
-    if running:
+    if running or (overlay_registered and parsed is not None):
         return start_global_hotkey(canonical)
 
     with _hotkey_lock:

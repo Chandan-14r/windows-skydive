@@ -172,3 +172,98 @@ def test_instant_whatsapp_send_without_confirmation_wait():
     assert len(clicked) == 1 and clicked[0][0] > 800
     assert skydive_engine.get_pending_whatsapp_draft() is None
 
+
+def test_youtube_playback_speed_and_select_app_routing():
+    from unittest.mock import patch
+    from app.services import skydive_browser, skydive_os_skills, skydive_engine
+
+    # 1. parse_youtube_play MUST NEVER hijack playback speed commands
+    assert skydive_browser.parse_youtube_play("play the video in 1.5x speed") is None
+    assert skydive_browser.parse_youtube_play("play video at 2x") is None
+    assert skydive_browser.parse_youtube_play("play the video faster") is None
+
+    # 2. Fast-path routes playback speed cleanly
+    p15 = skydive_engine._parse_fast_path_intent("play the video in 1.5x speed")
+    assert p15 and p15["kind"] == "os_skill"
+    assert p15["os_skill"]["skill"] == "playback_speed"
+    assert p15["os_skill"]["args"]["speed"] == 1.5
+
+    pn = skydive_engine._parse_fast_path_intent("normal speed")
+    assert pn and pn["os_skill"]["skill"] == "playback_speed" and pn["os_skill"]["args"]["speed"] == 1.0
+
+    pu = skydive_engine._parse_fast_path_intent("speed up")
+    assert pu and pu["os_skill"]["skill"] == "playback_speed" and pu["os_skill"]["args"]["delta"] == 0.25
+
+    pd = skydive_engine._parse_fast_path_intent("slow down")
+    assert pd and pd["os_skill"]["skill"] == "playback_speed" and pd["os_skill"]["args"]["delta"] == -0.25
+
+    # 3. "select youtube" / "choose whatsapp" routes to focus_window, NOT screen_click
+    sy = skydive_engine._parse_fast_path_intent("select youtube")
+    assert sy and sy["kind"] == "os_skill" and sy["os_skill"]["skill"] == "focus_window"
+    assert sy["os_skill"]["args"]["target"] == "youtube"
+
+    cw = skydive_engine._parse_fast_path_intent("choose whatsapp")
+    assert cw and cw["kind"] == "os_skill" and cw["os_skill"]["skill"] == "focus_window"
+    assert cw["os_skill"]["args"]["target"] == "whatsapp"
+
+    # 4. Execution sends exact Shift+> (2x for 1.0 -> 1.5x) then Shift+< (2x for 1.5 -> 1.0x), never clicking a video link
+    skydive_os_skills._last_playback_speed.clear()
+    hotkeys: list[list[str]] = []
+    fake_win = {"hwnd": 9991, "title": "Cool Video - YouTube - Google Chrome", "process": "chrome.exe"}
+    with (
+        patch.object(skydive_os_skills, "_find_matching_window", return_value=fake_win),
+        patch.object(skydive_os_skills.skydive_win32, "window_show_command"),
+        patch.object(skydive_os_skills.skydive_perception, "capture_uia_controls_sync", return_value=[]),
+        patch.object(skydive_os_skills.skydive_win32, "send_hotkey", side_effect=lambda k: hotkeys.append(list(k))),
+    ):
+        r1 = skydive_os_skills.execute_os_skill_sync({"skill": "playback_speed", "args": {"speed": 1.5, "target": "youtube"}})
+        r2 = skydive_os_skills.execute_os_skill_sync({"skill": "playback_speed", "args": {"speed": 1.0, "target": "youtube"}})
+
+    assert r1["ok"] is True and r1["meta"]["speed"] == 1.5
+    assert r2["ok"] is True and r2["meta"]["speed"] == 1.0
+    assert hotkeys == [["shift", "."], ["shift", "."], ["shift", ","], ["shift", ","]]
+
+
+def test_whatsapp_smart_contact_matching_and_my_mom_ccns_group():
+    from app.services import skydive_actions as actions
+
+    # 1. Filler stripping normalizes conversational group/contact phrases cleanly
+    assert actions.clean_contact_query("my mom") == "mom"
+    assert actions.clean_contact_query("ccns group") == "ccns"
+    assert actions.clean_contact_query("the CCNS group chat") == "CCNS"
+    assert actions.clean_contact_query("Alex Chen") == "Alex Chen"
+
+    # 2. parse_social cleans contact names right away so WhatsApp search types "mom" and "ccns"
+    p_mom = actions.parse_social("send hello to my mom on whatsapp")
+    assert p_mom == {"kind": "whatsapp_send", "contact": "mom", "message": "hello"}
+
+    p_ccns_open = actions.parse_social("open and send msg to ccns group", whatsapp_active=True)
+    assert p_ccns_open == {"kind": "whatsapp_send", "contact": "ccns", "message": ""}
+
+    p_ccns_msg = actions.parse_social("open whatsapp and send msg to ccns group saying class at 10")
+    assert p_ccns_msg == {"kind": "whatsapp_send", "contact": "ccns", "message": "class at 10"}
+
+    # 3. same_name matches "CCNS" <-> "ccns group" and "Mom" <-> "my mom" while rejecting Alex vs Alex Chen
+    assert actions.same_name("CCNS", "ccns group") is True
+    assert actions.same_name("Mom", "my mom") is True
+    assert actions.same_name("Alex Chen", "Alex") is False
+
+    # 4. contact_row resolves "ccns group" -> "CCNS" and "my mom" -> "Mom" cleanly
+    items = [
+        {"source": "foreground", "enabled": True, "control_type": "edit", "name": "Search or start a new chat", "norm_x": 150, "norm_y": 100},
+        {"source": "foreground", "enabled": True, "control_type": "listitem", "name": "CCNS", "norm_x": 150, "norm_y": 240},
+        {"source": "foreground", "enabled": True, "control_type": "listitem", "name": "Mom", "norm_x": 150, "norm_y": 320},
+    ]
+    assert actions.contact_row(items, "ccns group")["name"] == "CCNS"
+    assert actions.contact_row(items, "my mom")["name"] == "Mom"
+
+    # 5. Default API / engine / writer confirm_whatsapp is False (instant direct send!)
+    from app.api.skydive import WriteAnywhereRequest
+    import inspect
+    from app.services import skydive_engine, skydive_writer
+    assert WriteAnywhereRequest.model_fields["confirm_whatsapp"].default is False
+    assert inspect.signature(skydive_engine.launch_skydive_session).parameters["confirm_whatsapp"].default is False
+    assert inspect.signature(skydive_engine._try_fast_path_v2).parameters["confirm_whatsapp"].default is False
+    assert inspect.signature(skydive_writer.insert_text_anywhere).parameters["confirm_whatsapp"].default is False
+
+

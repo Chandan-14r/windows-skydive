@@ -48,6 +48,7 @@ from app.services import (
     skydive_opensky,
     skydive_os_skills,
     skydive_smart_intent,
+    skydive_social_poster,
     skydive_win32,
     skydive_writer,
 )
@@ -519,6 +520,49 @@ class OverlayController:
             payload["ttl_ms"] = int(ttl_ms)
         self._send(payload)
 
+    def move_cursor(
+        self,
+        x: int,
+        y: int,
+        label: str = "",
+        color: str = "#10b981",
+        ttl_ms: int | None = 3600,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "cmd": "cursor_move",
+            "x": int(x),
+            "y": int(y),
+            "label": label,
+            "color": color,
+        }
+        if ttl_ms is not None:
+            payload["ttl_ms"] = int(ttl_ms)
+        self._send(payload)
+
+    def pulse_click(
+        self,
+        x: int,
+        y: int,
+        button: str = "left",
+        label: str = "",
+        color: str = "#10b981",
+        ttl_ms: int | None = 3200,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "cmd": "cursor_click",
+            "x": int(x),
+            "y": int(y),
+            "button": button,
+            "label": label,
+            "color": color,
+        }
+        if ttl_ms is not None:
+            payload["ttl_ms"] = int(ttl_ms)
+        self._send(payload)
+
+    def clear_cursor(self) -> None:
+        self._send({"cmd": "cursor_clear"})
+
     def clear_target(self) -> None:
         self._send({"cmd": "clear_target"})
 
@@ -899,7 +943,7 @@ def _build_skydive_system_instruction(mode: Literal["act", "guide"]) -> str:
         "   - Prefer exact UIA control coordinates (`@(norm_x,norm_y)`) and `[focused]`/`[editable]` hints when clicking inputs or taskbar buttons instead of guessing.\n"
         "   - For each new browser search or URL, start a fresh tab with Ctrl+T. Never reuse the active page. "
         "Use the official URL for named sites, github.com/repos for my repositories. Wait for results before selecting "
-        "a matching hyperlink, not the query box or a tab title. Open links with Ctrl+Shift+click.\n"
+        "a matching hyperlink, not the query box or a tab title. Click visible posts, cards, buttons, and links directly in place with a normal left click (do NOT hold Ctrl+Shift or open a new tab unless explicitly asked).\n"
         "   - Use native hotkeys cleanly when appropriate: close tab `['ctrl', 'w']`, new tab `['ctrl', 't']`, zoom in `['ctrl', 'add']`, zoom out `['ctrl', 'subtract']`, reset zoom `['ctrl', '0']`, fullscreen `f11`, minimize all `['win', 'd']`, snap left/right `['win', 'left']`/`['win', 'right']`.\n"
         "   - To open any visible folder, file, or desktop icon in File Explorer or on the Desktop, ALWAYS use `double_click` at its center (a single `click` only selects it without opening!).\n"
         "   - Alternatively, inside File Explorer call `hotkey` `['ctrl', 'l']` and `type` the folder path with `press_enter=true`.\n"
@@ -1092,27 +1136,11 @@ def _execute_windows_action_sync(
             skydive_win32.move_mouse_smooth(actual_x, actual_y, duration=0.0, steps=1, abort_flag=runtime.abort_flag)
             settle_delay = 0.04
         elif fname in ("click", "double_click", "triple_click"):
-            fg = skydive_win32.get_foreground_window_info()
-            proc = str(fg.get("process_name", "")).lower()
-            if proc in _BROWSER_PROC_NAMES:
-                links = capture_uia_controls_sync(max_items=168, timeout_sec=1.1, browser_links=True)
-                if runtime.abort_flag.is_set() or skydive_win32.get_foreground_window_info() != fg:
-                    return {"error": "Browser focus changed"}, None, None
-                for item in links:
-                    if item.get("control_type") != "hyperlink" or not item.get("norm_bounds"):
-                        continue
-                    left, top, right, bottom = item["norm_bounds"]
-                    if left <= args["x"] <= right and top <= args["y"] <= bottom:
-                        if item.get("href"):
-                            result = _open_browser_tab(proc, item["href"], fg, runtime)
-                            return {"opened": result.get("launched", False)}, actual_x, actual_y
-                        _activate_link(actual_x, actual_y)
-                        runtime.last_agent_cursor = (actual_x, actual_y)
-                        return {"clicked": True}, actual_x, actual_y
-                if _SEARCH_TITLE.search(fg.get("title", "")) and not links:
-                    return {"error": "Cannot confirm browser links"}, None, None
+            # Click directly in place on the current tab (posts, tweets, cards, buttons, links).
+            # Never hijack a regular left-click into Ctrl+T / Ctrl+Shift+Click!
             clicks = {"click": 1, "double_click": 2, "triple_click": 3}[fname]
             skydive_win32.click_mouse(actual_x, actual_y, button="left", clicks=clicks, duration=0.0)
+            runtime.last_agent_cursor = (actual_x, actual_y)
             settle_delay = 0.09 if clicks == 1 else 0.16
         elif fname == "right_click":
             skydive_win32.click_mouse(actual_x, actual_y, button="right", clicks=1, duration=0.0)
@@ -1686,6 +1714,11 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
 
     cleaned = re.sub(r"^(?:(?:hey )?sky ?dive[, ]+|please[, ]+|(?:can|could|would) you )+", "", cleaned, flags=re.I)
 
+    # Multi-platform social post organizer ("post to reddit, instagram and twitter about ... with pics")
+    social_post_hit = skydive_social_poster.parse_social_post_command(cleaned)
+    if social_post_hit is not None:
+        return social_post_hit
+
     # Smart persistent alarms, timers & reminders ("schedule an alarm for 7 am", "5 minute timer", etc.)
     alarm_hit = skydive_alarms.parse_alarm_or_reminder(cleaned)
     if alarm_hit is not None:
@@ -1924,6 +1957,13 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
         skydive_opensky.local_router.reset()
         return {"kind": "search_clear_x", "app": app_q}
 
+    # 0c1. Deterministic playback speed / explicit app-tab selection BEFORE youtube_play or screen_click!
+    _pre_skill = skydive_os_skills._parse_rules_os_skill(core)
+    if _pre_skill and _pre_skill.get("skill") in ("playback_speed", "focus_window"):
+        skydive_opensky.local_router.reset()
+        _pre_skill["routed_by"] = "win32-rules"
+        return {"kind": "os_skill", "os_skill": _pre_skill}
+
     youtube_play = skydive_browser.parse_youtube_play(core)
     if youtube_play and (re.search(r"you\s*tube", core, re.I) or re.search(
         r"(?:^|\s|[-|])YouTube(?:\s|$)",
@@ -2028,7 +2068,15 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
             if (
                 clean_tgt
                 and len(clean_tgt) >= 1
-                and not re.match(r"^(?:all|it|this|that|at\s+the\s+end)\b", clean_tgt, re.IGNORECASE)
+                and not re.match(r"^(?:all|it|at\s+the\s+end)\b", clean_tgt, re.IGNORECASE)
+                and not (
+                    re.match(r"^(?:this|that)\b", clean_tgt, re.IGNORECASE)
+                    and not re.fullmatch(
+                        r"(?:this|that)\s+(?:post|tweet|article|thread|status)(?:\s+(?:one|link))?",
+                        clean_tgt,
+                        re.IGNORECASE,
+                    )
+                )
             ):
                 return {
                     "kind": "screen_click",
@@ -2522,7 +2570,7 @@ async def _try_fast_path_v2(
     screen_h: int,
     verify_against_vault: bool,
     require_safety_confirmations: bool,
-    confirm_whatsapp: bool = True,
+    confirm_whatsapp: bool = False,
     show_overlay: bool,
 ) -> dict[str, Any] | None:
     """Execute deterministic zero-turn OpenSky & Windows fast-paths cleanly."""
@@ -2614,7 +2662,7 @@ async def _try_fast_path_v2(
     if parsed is None:
         return None
 
-    if require_safety_confirmations and parsed["kind"] not in ("os_skill", "opensky_local", "alarm_skill", "smart_intent", "whatsapp_send", "whatsapp_confirm", "whatsapp_call", "whatsapp_close_media", "youtube_comment", "social_unclear"):
+    if require_safety_confirmations and parsed["kind"] not in ("os_skill", "opensky_local", "alarm_skill", "smart_intent", "social_post", "whatsapp_send", "whatsapp_confirm", "whatsapp_call", "whatsapp_close_media", "youtube_comment", "social_unclear"):
         check_fn = "launch_target" if parsed["kind"] == "open_target" else "type"
         flagged, _ = _requires_strict_policy_confirmation(
             check_fn,
@@ -2671,6 +2719,44 @@ async def _try_fast_path_v2(
             used_model=used_model,
         )
         runtime.emit("step", {"session_id": session_id, "model_used": used_model, "step": emitted})
+
+    if kind == "social_post":
+        t0 = time.perf_counter()
+        org = await asyncio.to_thread(
+            skydive_social_poster.organize_social_posts,
+            str(parsed["topic"]),
+            list(parsed["platforms"]),
+            subreddit=str(parsed.get("subreddit") or ""),
+            media_wanted=bool(parsed.get("media_wanted")),
+            media_kind=str(parsed.get("media_kind") or "any"),
+            folder_hint=str(parsed.get("folder_hint") or ""),
+            media_query=str(parsed.get("media_query") or ""),
+            media_count=int(parsed.get("media_count") or 1),
+        )
+        drafts = org.get("drafts") or []
+        media_items = org.get("selected_media") or []
+        prepared = []
+        for idx, d in enumerate(drafts):
+            prep = await asyncio.to_thread(
+                skydive_social_poster.stage_and_open_social_post,
+                d["platform"],
+                d["title"],
+                d["body"],
+                subreddit=d.get("subreddit", ""),
+                media_paths=[m["path"] for m in media_items] if idx == 0 else None,
+                open_browser=True,
+                copy_mode="media" if (idx == 0 and media_items) else "text",
+            )
+            prepared.append(prep)
+        plat_names = ", ".join(d["display_name"] for d in drafts)
+        media_msg = f" Attached/staged {len(media_items)} file(s): {', '.join(m['name'] for m in media_items)}." if media_items else ""
+        summary = (
+            f"Organized post for {plat_names} via {org.get('provider', 'local')}.{media_msg} "
+            f"Opened composer tab(s) — review, press Ctrl+V if media is staged, and click Post when ready."
+        )
+        step_ms = int((time.perf_counter() - t0) * 1000)
+        await _record_step(1, "social_post", {"platforms": parsed["platforms"], "media_count": len(media_items), "provider": org.get("provider")}, summary, step_ms)
+        return {"used_model": f"social-poster/{org.get('provider', 'local')}", "step_count": 1, "ok": True, "final_summary": summary}
 
     if kind == "alarm_skill":
         t0 = time.perf_counter()
@@ -2976,8 +3062,74 @@ async def _try_fast_path_v2(
         def missed(reason):
             return {"used_model": "screen-first", "step_count": 0, "final_summary": reason}
 
+        # Social feed helper: "click on the post" / "open the tweet" targets the in-feed post hyperlink,
+        # NEVER the sidebar "Post" compose button and NEVER opens a new tab!
+        _is_social_post_ref = bool(
+            str(original.get("process_name", "")).lower() in _BROWSER_PROC_NAMES
+            and re.fullmatch(
+                r"(?:(?:the|this|that|first|top|latest|second|third)\s+)?(?:post|tweet|article|thread|status)(?:\s+(?:one|link))?",
+                target_text.strip(),
+                re.I,
+            )
+        )
+        if _is_social_post_ref:
+            feed_controls = await asyncio.to_thread(
+                capture_uia_controls_sync, 168, 1.1, browser_links=True
+            )
+            _permalink_re = re.compile(r"/status/\d+|/comments/|/p/|/reel/", re.I)
+            post_links = [
+                c for c in feed_controls
+                if c.get("source") == "foreground"
+                and c.get("enabled", True)
+                and c.get("control_type") == "hyperlink"
+                and 200 <= int(c.get("norm_x") or 0) <= 780
+                and 120 <= int(c.get("norm_y") or 0) <= 920
+                and (
+                    _permalink_re.search(str(c.get("href") or ""))
+                    or len(str(c.get("name") or "").strip()) >= 12
+                )
+            ]
+            # Group links sharing roughly the same vertical slot (~70 units) and pick the permalink
+            # or longest descriptive link inside each post (never the sidebar "Post" compose button).
+            deduped_posts: list[dict[str, Any]] = []
+            for pl in sorted(post_links, key=lambda c: int(c.get("norm_y") or 0)):
+                pl_y = int(pl.get("norm_y") or 0)
+                if not deduped_posts or abs(pl_y - int(deduped_posts[-1].get("norm_y") or 0)) > 70:
+                    deduped_posts.append(pl)
+                else:
+                    prev = deduped_posts[-1]
+                    pl_is_perm = bool(_permalink_re.search(str(pl.get("href") or "")))
+                    prev_is_perm = bool(_permalink_re.search(str(prev.get("href") or "")))
+                    if (pl_is_perm and not prev_is_perm) or (
+                        pl_is_perm == prev_is_perm
+                        and len(str(pl.get("name") or "")) > len(str(prev.get("name") or ""))
+                    ):
+                        deduped_posts[-1] = pl
+            ord_idx = 0
+            low_tgt = target_text.lower()
+            if "second" in low_tgt:
+                ord_idx = 1
+            elif "third" in low_tgt:
+                ord_idx = 2
+            if ord_idx < len(deduped_posts):
+                chosen_post = deduped_posts[ord_idx]
+                hit = {
+                    "name": str(chosen_post.get("name") or target_text)[:80],
+                    "control_type": "hyperlink",
+                    "norm_x": int(chosen_post["norm_x"]),
+                    "norm_y": int(chosen_post["norm_y"]),
+                    "source": "uia_feed",
+                    "score": 1.0,
+                }
+            else:
+                hit = None
+        else:
+            hit = None
+
         taskbar = "taskbar" in target_text.lower()
-        if _is_whatsapp(original) and not taskbar:
+        if hit is not None:
+            pass
+        elif _is_whatsapp(original) and not taskbar:
             controls = await asyncio.to_thread(capture_whatsapp_controls_fast_sync,
                                                 original["hwnd"], "named", target_text)
             hit = skydive_grounding.choose_screen_target(
@@ -3013,16 +3165,14 @@ async def _try_fast_path_v2(
             if runtime.abort_flag.is_set() or fg != original:
                 return missed("The window changed. No click was made.")
             if (mouse_btn == "left" and hit.get("control_type") == "hyperlink"
-                    and str(fg.get("process_name", "")).lower() in _BROWSER_PROC_NAMES):
-                if re.search(r"\bYouTube\b", fg.get("title", ""), re.I):
-                    confirmed = await _play_visible_youtube_video(runtime, "", hit["name"], screen_w, screen_h)
-                else:
-                    confirmed = None
-                if not confirmed and not runtime.abort_flag.is_set() and skydive_win32.get_foreground_window_info() == fg:
-                    confirmed = await _open_result_link(runtime, hit["name"], "", screen_w, screen_h)
+                    and str(fg.get("process_name", "")).lower() in _BROWSER_PROC_NAMES
+                    and re.search(r"\bYouTube\b", fg.get("title", ""), re.I)):
+                confirmed = await _play_visible_youtube_video(runtime, "", hit["name"], screen_w, screen_h)
                 if not confirmed:
-                    return {"used_model": used_model, "step_count": 0, "final_summary": "Link could not be confirmed."}
+                    # Fall back to direct in-place left click instead of opening a new tab
+                    await asyncio.to_thread(skydive_win32.click_mouse, px, py, mouse_btn, mouse_clicks, 0.0)
             else:
+                # Click directly in place on the current tab (posts, tweets, buttons, links)!
                 await asyncio.to_thread(skydive_win32.click_mouse, px, py, mouse_btn, mouse_clicks, 0.0)
             step_ms = int((time.perf_counter() - t0) * 1000)
             step_action = "right_click" if mouse_btn == "right" else ("double_click" if mouse_clicks == 2 else "click")
@@ -3420,21 +3570,34 @@ async def _try_fast_path_v2(
                 return stopped("Could not verify the editor contents. Nothing submitted.")
             if cancel:
                 return await recorded("cancel_draft", "Draft cleared. Nothing submitted.")
-            # Instant direct WhatsApp send when confirm_whatsapp is disabled (local desktop fast mode).
+            # Instant direct WhatsApp send when confirm_whatsapp is disabled (default on local desktop).
             # Always keeps exact recipient verification, compose-box verification & viewer close active!
             if not confirm_whatsapp and not youtube and not call:
                 send_rows = await observe(
                     lambda r: (editor_for(r) or {}).get("value") == message and actions.submit_button(r, editor_for(r), False),
-                    1.5,
+                    1.2,
                     stage="submit",
                 )
                 send_editor = editor_for(send_rows)
                 send_btn = actions.submit_button(send_rows, send_editor, False) if send_editor else None
-                if not send_btn or not send_editor or send_editor.get("value") != message or not on_target():
-                    return stopped("Could not verify recipient, text, and Send button. Nothing submitted.")
-                await _click_uia_item(send_btn)
-                cleared = await observe(lambda r: (editor_for(r) or {}).get("value") == "", .45, stage="editor")
-                result = "The editor cleared." if cleared else "The editor did not visibly clear."
+                if send_btn and send_editor and send_editor.get("value") == message and on_target():
+                    await _click_uia_item(send_btn)
+                    cleared = await observe(lambda r: (editor_for(r) or {}).get("value") == "", .45, stage="editor")
+                    result = "The editor cleared." if cleared else "The editor did not visibly clear."
+                    return await recorded("whatsapp_direct_send", f"Sent to {recipient}: {message}. {result}")
+                # WebView2 / WhatsApp Beta fallback: if Send icon isn't exposed by UIA, press Enter on the verified focused composer
+                if not on_target():
+                    return stopped("WhatsApp lost focus before sending. Nothing submitted.")
+                verify_rows = await observe(lambda r: (editor_for(r) or {}).get("value") == message, 0.5, stage="editor")
+                verified_ed = editor_for(verify_rows)
+                if not verified_ed or verified_ed.get("value") != message or not on_target():
+                    return stopped("Could not verify recipient and message text. Nothing submitted.")
+                if not verified_ed.get("focused"):
+                    await _click_uia_item(verified_ed)
+                    await _async_abortable_sleep(runtime, 0.06)
+                await asyncio.to_thread(skydive_win32.press_key, "enter")
+                cleared = await observe(lambda r: (editor_for(r) or {}).get("value") == "", .55, stage="editor")
+                result = "The editor cleared." if cleared else "Pressed Enter; editor did not visibly clear."
                 return await recorded("whatsapp_direct_send", f"Sent to {recipient}: {message}. {result}")
             summary = (f"Drafted public YouTube comment on {recipient}" if youtube else f"Drafted WhatsApp message for {recipient}")
             summary += f" — {message}. Say 'confirm' to submit or 'cancel'."
@@ -4617,7 +4780,7 @@ async def run_skydive_session_loop(
     speed_tier: str = "fast",
     verify_against_vault: bool = True,
     require_safety_confirmations: bool = True,
-    confirm_whatsapp: bool = True,
+    confirm_whatsapp: bool = False,
     notify_whatsapp: bool = True,
     show_overlay: bool = True,
     auto_minimize_browser: bool = True,
@@ -4977,6 +5140,20 @@ async def run_skydive_session_loop(
                         had_pointer_action = True
                     if vg_changed:
                         any_visual_change = True
+                        # Fire the click ripple ONLY after verified action success (never on no-op/failed clicks
+                        # and never before post_frame capture so the ripple cannot pollute visual_guard pixel diffs)
+                        if (
+                            show_overlay
+                            and mode == "act"
+                            and not aborted_mid_turn
+                            and not action_result.get("error")
+                            and action_result.get("ok") is not False
+                            and px_x is not None
+                            and px_y is not None
+                            and fname in ("click", "click_at", "double_click", "right_click")
+                        ):
+                            btn = "double" if fname == "double_click" else "right" if fname == "right_click" else "left"
+                            overlay_controller.pulse_click(px_x, px_y, button=btn, label=intent)
                     elif mode == "act" and fname in ("click", "click_at", "double_click"):
                         vg_note = (
                             (vg_note + " ") if vg_note else ""
@@ -5169,7 +5346,7 @@ def launch_skydive_session(
     speed_tier: str = "fast",
     verify_against_vault: bool = True,
     require_safety_confirmations: bool = True,
-    confirm_whatsapp: bool = True,
+    confirm_whatsapp: bool = False,
     notify_whatsapp: bool = True,
     show_overlay: bool = True,
     auto_minimize_browser: bool = True,

@@ -60,7 +60,7 @@ def desk(monkeypatch, tmp_path):
         result = asyncio.run(engine._try_fast_path_v2(
             "test", engine.ActiveSessionRuntime("test", None), goal=command, mode="act",
             screen_w=1920, screen_h=1080, verify_against_vault=False, require_safety_confirmations=True,
-            show_overlay=False))
+            confirm_whatsapp=True, show_overlay=False))
         assert result is not None
         return result["final_summary"]
     yield SimpleNamespace(run=run, api=api, scan=scan)

@@ -52,3 +52,9 @@ test("do not fake desktop actions or eval user input", () => {
   assert.equal(webAction("calculate 0 / 0").url, undefined);
   assert.ok(webAction("app packs").packs);
 });
+
+test("social posting commands route cleanly", () => {
+  assert.ok(webAction("tweet about launching Windows Skydive").url.startsWith("https://x.com/intent/tweet?text="));
+  assert.ok(webAction("post to reddit about Windows Skydive").url.startsWith("https://www.reddit.com/submit?"));
+  assert.ok(webAction("post to reddit, instagram and twitter about launch").social);
+});

@@ -20,7 +20,7 @@ def get_health():
     return {
         "status": "healthy",
         "service": "Windows Skydive Standalone API",
-        "version": "1.2.0",
+        "version": "1.2.1",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "providers": {
             "gemini_configured": bool(settings.gemini_api_key.strip()),

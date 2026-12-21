@@ -69,6 +69,8 @@ import type {
 import { ApiKeySetupModal } from "./ApiKeySetupModal";
 import { AppPacksDrawer } from "./AppPacksDrawer";
 import { CameraRpsArena } from "./CameraRpsArena";
+import { HotkeyRecorder } from "./HotkeyRecorder";
+import { SocialStudioModal } from "./SocialStudioModal";
 import { CommandOverlay } from "./CommandOverlay";
 
 interface SkydiveViewProps {
@@ -160,6 +162,17 @@ export function SkydiveView(_props: SkydiveViewProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [cameraRpsOpen, setCameraRpsOpen] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
+  const [socialOpen, setSocialOpen] = useState(false);
+  const [socialTopic, setSocialTopic] = useState("");
+  const [selectedApp, setSelectedApp] = useState<string>("");
+  const [globalHotkey, setGlobalHotkey] = useState("alt+space");
+  useEffect(() => {
+    if (hosted) return;
+    void api.getOverlayHotkey().then((res) => {
+      if (res?.configured) setGlobalHotkey(res.configured);
+      else if (res?.hotkey) setGlobalHotkey(res.hotkey);
+    }).catch(() => {});
+  }, []);
   const [overlayOpen, setOverlayOpen] = useState(false);
 
   const eventSourceRef = useRef<ReturnType<typeof sessionEvents> | null>(null);
@@ -549,6 +562,10 @@ export function SkydiveView(_props: SkydiveViewProps) {
           reply = "New tab · " + new URL(action.url).hostname;
         } else reply = "Your browser blocked the new tab. Allow pop-ups for Skydive and try again.";
       } else if (action.packs) setDrawerOpen(true);
+      else if ("social" in action && action.social) {
+        setSocialTopic(command);
+        setSocialOpen(true);
+      }
       else if (action.desktop) showDesktopInfo();
       setWebHistory(prev=>[{text:command, reply},...prev].slice(0,30));
       liveVoice.speakShortConfirmation(reply);
@@ -766,6 +783,10 @@ export function SkydiveView(_props: SkydiveViewProps) {
                 <Camera />
                 Camera RPS
               </button>
+              <button title="Organize posts for Reddit, X, Instagram & more with local pics/videos" onClick={() => setSocialOpen(true)}>
+                <SendHorizontal />
+                Social Studio
+              </button>
               <button onClick={showDesktopInfo}>
                 <Monitor /> {connected() ? "Connected PC" : hosted ? "Connect PC" : "Web link"}
               </button>
@@ -932,7 +953,11 @@ export function SkydiveView(_props: SkydiveViewProps) {
                     maxLength={1500}
                     aria-label={webMode ? "Web command" : "Desktop command"}
                     readOnly={dictating}
-                    placeholder="Try “Open my GitHub repositories”"
+                    placeholder={
+                      selectedApp
+                        ? `Command ${selectedApp} (e.g. ${selectedApp === "YouTube" ? "“Play video at 1.5x speed”" : `“Open ${selectedApp}”`})`
+                        : "Try “Open my GitHub repositories” or “Play video at 1.5x speed”"
+                    }
                     value={goal}
                     onChange={(e) => setGoal(e.target.value)}
                     onKeyDown={(e) => {
@@ -942,6 +967,47 @@ export function SkydiveView(_props: SkydiveViewProps) {
                       }
                     }}
                   />
+                  <div className="flex flex-wrap items-center gap-1.5 pb-1" role="group" aria-label="Target app selector">
+                    {["", "YouTube", "WhatsApp", "Chrome", "Edge", "VS Code"].map((appName) => {
+                      const active = selectedApp === appName;
+                      const label = appName || "Active window";
+                      return (
+                        <button
+                          key={label}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => {
+                            setSelectedApp(appName);
+                            if (appName && !webMode && canRun) {
+                              run(`Switch to ${appName}`, "act");
+                            }
+                          }}
+                          className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors active:scale-[0.97] ${
+                            active
+                              ? "border-sky-400/70 bg-sky-500/20 text-sky-200 font-semibold"
+                              : "border-white/10 bg-white/[0.03] text-slate-400 hover:text-white"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                    {!webMode && selectedApp === "YouTube" && (
+                      <span className="inline-flex flex-wrap items-center gap-1 ml-1 pl-2 border-l border-white/10">
+                        {["1x", "1.25x", "1.5x", "2x"].map((spd) => (
+                          <button
+                            key={spd}
+                            type="button"
+                            disabled={!canRun}
+                            onClick={() => run(`Play video at ${spd} speed`, "act")}
+                            className="rounded-full border border-emerald-400/35 bg-emerald-500/10 hover:bg-emerald-500/20 px-2 py-0.5 text-[11px] font-mono text-emerald-200 active:scale-[0.97]"
+                          >
+                            {spd}
+                          </button>
+                        ))}
+                      </span>
+                    )}
+                  </div>
                   <div>
                     <button type="button" aria-pressed={mode === "act"} onClick={() => setMode("act")}>
                       Act
@@ -1087,7 +1153,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
             </section>
           </div>
           <footer>
-            <span>Windows Skydive · {webMode ? "Web mode" : connected() ? "Connected mode" : "v1.2.0"}</span>
+            <span>Windows Skydive · {webMode ? "Web mode" : connected() ? "Connected mode" : "v1.2.1"}</span>
             <button onClick={viewRun}>
               <FileCheck2 />
               {webMode ? "Web history" : "Steps & receipt"}
@@ -1195,6 +1261,13 @@ export function SkydiveView(_props: SkydiveViewProps) {
           </>}
           {!webMode && panel === "Settings" && (
             <>
+              {!hosted && (
+                <HotkeyRecorder
+                  value={globalHotkey}
+                  onChange={setGlobalHotkey}
+                  autoSave={true}
+                />
+              )}
               <button className="sd-line w-full" onClick={toggleTheme}>Theme · {theme === "dark" ? "Dark" : "Light"}</button>
               <label className="sd-line">
                 Speech language{" "}
@@ -1692,6 +1765,14 @@ export function SkydiveView(_props: SkydiveViewProps) {
         }}
       />
 
+      {/* Social Post Studio (Reddit, X, Instagram, LinkedIn & Auto Media) */}
+      <SocialStudioModal
+        open={socialOpen}
+        onClose={() => setSocialOpen(false)}
+        webMode={webMode}
+        initialTopic={socialTopic}
+      />
+
       {/* API Keys & Free Offline Engine Setup Modal */}
       <ApiKeySetupModal
         open={setupOpen}
@@ -1700,6 +1781,12 @@ export function SkydiveView(_props: SkydiveViewProps) {
         onSaved={() => {
           void queryClient.invalidateQueries({ queryKey: ["skydive-setup"] });
           void queryClient.invalidateQueries({ queryKey: ["skydive-status"] });
+          if (!hosted) {
+            void api.getOverlayHotkey().then((res) => {
+              if (res?.configured) setGlobalHotkey(res.configured);
+              else if (res?.hotkey) setGlobalHotkey(res.hotkey);
+            }).catch(() => {});
+          }
         }}
       />
 

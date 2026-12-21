@@ -662,11 +662,155 @@ def test_pairing_boundary_blocks_local_only_overlay_compose_and_write_routes():
 
         # New loopback-only overlay/compose/write routes MUST return 403 for paired remote origin
         assert client.get(f"{BASE}/overlay/context", headers=paired_headers).status_code == 403
+        assert client.get(f"{BASE}/overlay/hotkey", headers=paired_headers).status_code == 403
         for path, body in (
             ("/overlay/show", {}),
             ("/overlay/hide", {"restore_focus": True}),
             ("/overlay/resize", {"width": 680, "height": 240}),
+            ("/overlay/hotkey", {"hotkey": "ctrl+alt+k"}),
             ("/compose", {"prompt": "hi"}),
             ("/write", {"text": "hi", "mode": "cursor"}),
         ):
             assert client.post(f"{BASE}{path}", headers=paired_headers, json=body).status_code == 403
+
+
+def test_overlay_hotkey_get_set_disable_invalid_and_reenable(monkeypatch):
+    saved: list[str | None] = []
+
+    def fake_save_keys(**kwargs):
+        hk = kwargs.get("overlay_hotkey")
+        saved.append(hk)
+        if hk is not None:
+            settings.overlay_hotkey = hk
+        return {}
+
+    monkeypatch.setattr(skydive_app_packs, "save_api_keys_to_env", fake_save_keys)
+
+    with TestClient(app) as client:
+        # GET returns full status shape
+        r_get = client.get("/api/skydive/overlay/hotkey")
+        assert r_get.status_code == 200
+        body = r_get.json()
+        assert {"hotkey", "hotkey_active", "hotkey_error", "configured"} <= set(body.keys())
+
+        # Custom combo (modifier + letter)
+        r_custom = client.post("/api/skydive/overlay/hotkey", json={"hotkey": "ctrl+alt+k"})
+        assert r_custom.status_code == 200
+        assert r_custom.json()["hotkey"] == "ctrl+alt+k"
+        assert r_custom.json()["configured"] == "ctrl+alt+k"
+
+        # Standalone function key
+        r_fn = client.post("/api/skydive/overlay/hotkey", json={"hotkey": "F9"})
+        assert r_fn.status_code == 200
+        assert r_fn.json()["hotkey"] == "f9"
+        assert r_fn.json()["configured"] == "f9"
+
+        # Disable hotkey
+        r_off = client.post("/api/skydive/overlay/hotkey", json={"hotkey": "none"})
+        assert r_off.status_code == 200
+        assert r_off.json()["hotkey"] == "none"
+        assert r_off.json()["hotkey_active"] is False
+        assert r_off.json()["configured"] == "none"
+
+        # Invalid specs return 400
+        for bad in ("a", "ctrl+shift", "bad+key"):
+            r_bad = client.post("/api/skydive/overlay/hotkey", json={"hotkey": bad})
+            assert r_bad.status_code == 400, f"Expected 400 for {bad!r}, got {r_bad.status_code}"
+
+    assert saved == ["ctrl+alt+k", "f9", "none"]
+
+    # Re-enabling after "none" when desktop overlay is registered MUST call start_global_hotkey
+    calls: list[str | None] = []
+    bridge.register_desktop_overlay(show_cb=lambda: None, hide_cb=lambda: None)
+    try:
+        with patch.object(
+            bridge,
+            "start_global_hotkey",
+            side_effect=lambda hk=None: (calls.append(hk), {"hotkey": hk, "hotkey_active": True, "hotkey_error": ""})[1],
+        ):
+            res = bridge.reconfigure_hotkey_if_running("ctrl+shift+k")
+    finally:
+        bridge.unregister_desktop_overlay()
+
+    assert calls == ["ctrl+shift+k"]
+    assert res["hotkey"] == "ctrl+shift+k"
+    assert res["hotkey_active"] is True
+
+
+def test_virtual_ai_cursor_interpolation_and_physical_mouse_restore():
+    from app.services import skydive_overlay, skydive_win32
+
+    # 1. Cubic ease-out interpolation starts at origin, eases ahead of linear midpoint, settles cleanly
+    x0, y0, done0 = skydive_overlay.compute_cursor_position(100, 200, 500, 600, 0.0, 0.2)
+    assert (x0, y0, done0) == (100.0, 200.0, False)
+
+    xm, ym, donem = skydive_overlay.compute_cursor_position(100, 200, 500, 600, 0.1, 0.2)
+    assert donem is False
+    assert xm > 300.0 and ym > 400.0  # ease-out moves faster early
+
+    x1, y1, done1 = skydive_overlay.compute_cursor_position(100, 200, 500, 600, 0.25, 0.2)
+    assert (x1, y1, done1) == (500.0, 600.0, True)
+
+    # 2. OverlayController sends cursor_move, cursor_click, and cursor_clear payloads cleanly
+    sent: list[dict] = []
+    with patch.object(engine.overlay_controller, "_send", side_effect=lambda p: sent.append(p)):
+        engine.overlay_controller.move_cursor(320, 240, label="Aiming")
+        engine.overlay_controller.pulse_click(320, 240, button="double", label="Open file")
+        engine.overlay_controller.clear_cursor()
+    assert sent[0]["cmd"] == "cursor_move" and sent[0]["label"] == "Aiming"
+    assert sent[1]["cmd"] == "cursor_click" and sent[1]["button"] == "double"
+    assert sent[2]["cmd"] == "cursor_clear"
+
+    # 3a. click_mouse(restore_cursor=True) returns user's physical cursor back to (42, 84) when untouched
+    restored: list[tuple[int, int]] = []
+    with (
+        patch.object(skydive_win32, "ensure_thread_dpi"),
+        patch.object(skydive_win32, "get_cursor_pos", side_effect=[(42, 84), (600, 400), (600, 400)]),
+        patch.object(skydive_win32, "move_mouse_smooth"),
+        patch.object(skydive_win32, "_send_inputs", return_value=1),
+        patch.object(skydive_win32, "is_user_holding_keys_or_mouse", return_value=False),
+        patch.object(skydive_win32, "align_windows_pointer", side_effect=lambda x, y: restored.append((x, y))),
+    ):
+        pos = skydive_win32.click_mouse(600, 400, button="left", clicks=1, restore_cursor=True)
+    assert pos == (600, 400)
+    assert restored == [(42, 84)]
+
+    # 3b. User interaction: moving physical mouse mid-click MUST NOT yank cursor backward
+    restored_moved: list[tuple[int, int]] = []
+    with (
+        patch.object(skydive_win32, "ensure_thread_dpi"),
+        patch.object(skydive_win32, "get_cursor_pos", side_effect=[(42, 84), (920, 510), (920, 510)]),
+        patch.object(skydive_win32, "move_mouse_smooth"),
+        patch.object(skydive_win32, "_send_inputs", return_value=1),
+        patch.object(skydive_win32, "is_user_holding_keys_or_mouse", return_value=False),
+        patch.object(skydive_win32, "align_windows_pointer", side_effect=lambda x, y: restored_moved.append((x, y))),
+    ):
+        skydive_win32.click_mouse(600, 400, button="left", clicks=1, restore_cursor=True)
+    assert restored_moved == []
+
+    # 3c. User interaction: holding mouse button/key MUST NOT restore cursor
+    restored_held: list[tuple[int, int]] = []
+    with (
+        patch.object(skydive_win32, "ensure_thread_dpi"),
+        patch.object(skydive_win32, "get_cursor_pos", side_effect=[(42, 84), (600, 400), (600, 400)]),
+        patch.object(skydive_win32, "move_mouse_smooth"),
+        patch.object(skydive_win32, "_send_inputs", return_value=1),
+        patch.object(skydive_win32, "is_user_holding_keys_or_mouse", return_value=True),
+        patch.object(skydive_win32, "align_windows_pointer", side_effect=lambda x, y: restored_held.append((x, y))),
+    ):
+        skydive_win32.click_mouse(600, 400, button="left", clicks=1, restore_cursor=True)
+    assert restored_held == []
+
+    # 4. Multi-monitor coordinate mapping (left secondary display with negative X + top offset)
+    lx, ly = skydive_overlay.screen_to_canvas(-960, 540, origin_x=-1920, origin_y=0, width=3840, height=1080)
+    assert (lx, ly) == (960.0, 540.0)
+    rx, ry = skydive_overlay.screen_to_canvas(1500, -200, origin_x=-1920, origin_y=-1080, width=3840, height=2160)
+    assert (rx, ry) == (3420.0, 880.0)
+
+    # 5. Action synchronization: pulse_click is called strictly AFTER visual_guard.inspect_transition and gated on vg_changed
+    import inspect
+    src = inspect.getsource(engine.run_skydive_session_loop)
+    assert "visual_guard.inspect_transition" in src
+    assert "overlay_controller.pulse_click" in src
+    assert src.index("visual_guard.inspect_transition") < src.index("overlay_controller.pulse_click")
+    assert "if vg_changed:" in src

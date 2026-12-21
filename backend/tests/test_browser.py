@@ -245,3 +245,94 @@ class DesktopTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.e._activate_link(400, 300)
         self.assertEqual(self.win.key_up.call_count, 2)
+
+    def test_click_twitter_post_clicks_in_place_without_new_tab(self):
+        x_tab = {"hwnd": 7, "title": "Home / X - Google Chrome", "process_name": "chrome.exe"}
+        self.win.get_foreground_window_info.return_value = x_tab
+        sidebar_post_btn = {
+            "name": "Post",
+            "control_type": "hyperlink",
+            "source": "foreground",
+            "enabled": True,
+            "norm_x": 110,
+            "norm_y": 620,
+            "href": "https://x.com/compose/post",
+        }
+        feed_author = {
+            "name": "OpenAI Official Account",
+            "control_type": "hyperlink",
+            "source": "foreground",
+            "enabled": True,
+            "norm_x": 380,
+            "norm_y": 280,
+            "href": "https://x.com/OpenAI",
+        }
+        feed_permalink = {
+            "name": "2h",
+            "control_type": "hyperlink",
+            "source": "foreground",
+            "enabled": True,
+            "norm_x": 490,
+            "norm_y": 282,
+            "href": "https://x.com/OpenAI/status/1234567890",
+        }
+        second_post = {
+            "name": "4h",
+            "control_type": "hyperlink",
+            "source": "foreground",
+            "enabled": True,
+            "norm_x": 490,
+            "norm_y": 540,
+            "href": "https://x.com/someone/status/9876543210",
+        }
+        # Capture signature check: enforce keyword-only browser_links=True!
+        captured_kwargs = {}
+        def fake_scan(max_items=24, timeout_sec=1.3, *, browser_links=False, **kw):
+            captured_kwargs["browser_links"] = browser_links
+            return [sidebar_post_btn, feed_author, feed_permalink, second_post]
+
+        self.scan.side_effect = fake_scan
+
+        parsed = self.e._parse_fast_path_intent("Click on the post")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["kind"], "screen_click")
+        self.assertEqual(parsed["target_text"], "post")
+
+        parsed_this = self.e._parse_fast_path_intent("Click on this post")
+        self.assertIsNotNone(parsed_this)
+        self.assertEqual(parsed_this["kind"], "screen_click")
+
+        with patch.object(self.e, "_open_browser_tab") as open_tab, \
+             patch.object(self.e, "_activate_link") as activate_link, \
+             patch.object(self.e, "capture_desktop_frame", return_value=Mock(png_bytes=b"png", sha256="abc")), \
+             patch.object(self.e, "_persist_skydive_step_record", return_value={"step_index": 1}):
+            res = asyncio.run(self.e._try_fast_path_v2(
+                "test-x-post", self.runtime,
+                goal="Click on the post", mode="act",
+                screen_w=1920, screen_h=1080,
+                verify_against_vault=False, require_safety_confirmations=True,
+                show_overlay=False,
+            ))
+            self.assertIsNotNone(res)
+            self.assertTrue(captured_kwargs.get("browser_links"))
+            self.assertEqual(res["step_count"], 1)
+            open_tab.assert_not_called()
+            activate_link.assert_not_called()
+            self.win.click_mouse.assert_called_once()
+            # Must click the feed permalink (norm_x=490, norm_y=282), NOT sidebar Post (norm_x=110)
+            cx, cy = self.win.click_mouse.call_args.args[:2]
+            self.assertAlmostEqual(cx, int(490 * 1920 / 1000), delta=2)
+            self.assertAlmostEqual(cy, int(282 * 1080 / 1000), delta=2)
+
+            # Direct VLM click on a browser hyperlink must also click in place, never Ctrl+T / Ctrl+Shift+Click
+            self.win.click_mouse.reset_mock()
+            self.win.get_cursor_pos.return_value = (cx, cy)
+            out, _, _ = self.e._execute_windows_action_sync(
+                "click", {"x": 490, "y": 282}, 1920, 1080, self.runtime,
+                "Click on the post", x_tab,
+            )
+            self.assertNotIn("error", out)
+            self.assertNotIn("blocked", out)
+            open_tab.assert_not_called()
+            activate_link.assert_not_called()
+            self.win.click_mouse.assert_called_once()

@@ -20,6 +20,33 @@ from typing import Any
 CHROMA_KEY = "#010203"
 DEFAULT_TARGET_TTL_MS = 6500
 DEFAULT_STATUS_TTL_MS = 8500
+DEFAULT_CURSOR_TTL_MS = 3800
+CURSOR_GLIDE_DURATION_S = 0.22
+RIPPLE_DURATION_S = 0.46
+
+
+def _ease_out_cubic(t: float) -> float:
+    clamped = max(0.0, min(1.0, float(t)))
+    return 1.0 - (1.0 - clamped) ** 3
+
+
+def compute_cursor_position(
+    start_x: float,
+    start_y: float,
+    target_x: float,
+    target_y: float,
+    elapsed_s: float,
+    duration_s: float = CURSOR_GLIDE_DURATION_S,
+) -> tuple[float, float, bool]:
+    """Interpolate virtual AI cursor using ease-out cubic curve. Returns (x, y, done)."""
+    if duration_s <= 0 or elapsed_s >= duration_s:
+        return (float(target_x), float(target_y), True)
+    e = _ease_out_cubic(elapsed_s / duration_s)
+    return (
+        start_x + (target_x - start_x) * e,
+        start_y + (target_y - start_y) * e,
+        False,
+    )
 
 
 def _enable_dpi_awareness() -> None:
@@ -62,7 +89,51 @@ def _is_parent_alive(parent_pid: int) -> bool:
         return False
 
 
-def _make_window_click_through(root: tk.Tk, width: int, height: int) -> None:
+def get_virtual_screen_bounds() -> tuple[int, int, int, int]:
+    """Return full multi-monitor virtual desktop bounds: (origin_x, origin_y, width, height)."""
+    try:
+        user32 = ctypes.windll.user32
+        vx = int(user32.GetSystemMetrics(76))   # SM_XVIRTUALSCREEN
+        vy = int(user32.GetSystemMetrics(77))   # SM_YVIRTUALSCREEN
+        vw = int(user32.GetSystemMetrics(78))   # SM_CXVIRTUALSCREEN
+        vh = int(user32.GetSystemMetrics(79))   # SM_CYVIRTUALSCREEN
+        if vw > 0 and vh > 0:
+            return (vx, vy, vw, vh)
+    except Exception:
+        pass
+    try:
+        user32 = ctypes.windll.user32
+        sw = int(user32.GetSystemMetrics(0))
+        sh = int(user32.GetSystemMetrics(1))
+        if sw > 0 and sh > 0:
+            return (0, 0, sw, sh)
+    except Exception:
+        pass
+    return (0, 0, 1920, 1080)
+
+
+def screen_to_canvas(
+    x: float,
+    y: float,
+    origin_x: int,
+    origin_y: int,
+    width: int,
+    height: int,
+    pad: int = 4,
+) -> tuple[float, float]:
+    """Translate global virtual-screen coordinates (may be negative on left/top monitors) to canvas-local coords."""
+    cx = max(float(pad), min(float(max(pad + 1, width - pad)), float(x) - float(origin_x)))
+    cy = max(float(pad), min(float(max(pad + 1, height - pad)), float(y) - float(origin_y)))
+    return (cx, cy)
+
+
+def _make_window_click_through(
+    root: tk.Tk,
+    width: int,
+    height: int,
+    origin_x: int = 0,
+    origin_y: int = 0,
+) -> None:
     """Apply Win32 WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST cleanly."""
     try:
         hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
@@ -87,8 +158,8 @@ def _make_window_click_through(root: tk.Tk, width: int, height: int) -> None:
         ctypes.windll.user32.SetWindowPos(
             hwnd,
             HWND_TOPMOST,
-            0,
-            0,
+            int(origin_x),
+            int(origin_y),
             int(width),
             int(height),
             SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
@@ -110,14 +181,16 @@ class SkydiveOverlayHUD:
         except Exception:
             pass
 
+        vx, vy, vw, vh = get_virtual_screen_bounds()
+        self.origin_x = vx
+        self.origin_y = vy
+        self.width = vw if vw > 0 else self.root.winfo_screenwidth()
+        self.height = vh if vh > 0 else self.root.winfo_screenheight()
         try:
-            sw = int(ctypes.windll.user32.GetSystemMetrics(0))
-            sh = int(ctypes.windll.user32.GetSystemMetrics(1))
+            self.primary_w = int(ctypes.windll.user32.GetSystemMetrics(0)) or self.width
         except Exception:
-            sw, sh = 0, 0
-        self.width = sw if sw > 0 else self.root.winfo_screenwidth()
-        self.height = sh if sh > 0 else self.root.winfo_screenheight()
-        self.root.geometry(f"{self.width}x{self.height}+0+0")
+            self.primary_w = self.width
+        self.root.geometry(f"{self.width}x{self.height}{self.origin_x:+d}{self.origin_y:+d}")
 
         self.canvas = tk.Canvas(
             self.root,
@@ -129,7 +202,7 @@ class SkydiveOverlayHUD:
         )
         self.canvas.pack(fill=tk.BOTH, expand=True)
         self.root.update_idletasks()
-        _make_window_click_through(self.root, self.width, self.height)
+        _make_window_click_through(self.root, self.width, self.height, self.origin_x, self.origin_y)
         self._is_mapped = False
         # Withdraw immediately while idle so zero topmost layered HWND covers the user's cursor
         self.root.withdraw()
@@ -143,6 +216,20 @@ class SkydiveOverlayHUD:
         self._status_visible = False
         self._status_expires_at: float | None = None
 
+        # Virtual AI Ghost Cursor ("external mouse") state
+        self._cursor_visible = False
+        self._cursor_x = float(self.width // 2)
+        self._cursor_y = float(self.height // 2)
+        self._cursor_sx = self._cursor_x
+        self._cursor_sy = self._cursor_y
+        self._cursor_tx = self._cursor_x
+        self._cursor_ty = self._cursor_y
+        self._cursor_move_start = 0.0
+        self._cursor_label = ""
+        self._cursor_color = "#10b981"
+        self._cursor_expires_at: float | None = None
+        self._ripples: list[dict[str, Any]] = []
+
         reader = threading.Thread(target=self._read_stdin, daemon=True)
         reader.start()
         if self.parent_pid > 0:
@@ -155,11 +242,13 @@ class SkydiveOverlayHUD:
         if visible and not self._is_mapped:
             self.root.deiconify()
             self.root.update_idletasks()
-            _make_window_click_through(self.root, self.width, self.height)
+            _make_window_click_through(self.root, self.width, self.height, self.origin_x, self.origin_y)
             self._is_mapped = True
         elif not visible and self._is_mapped:
             self.canvas.delete("status_pill")
             self.canvas.delete("target_hud")
+            self.canvas.delete("ai_cursor")
+            self.canvas.delete("ai_ripple")
             self.root.withdraw()
             self._is_mapped = False
 
@@ -188,12 +277,14 @@ class SkydiveOverlayHUD:
         self.canvas.delete("status_pill")
         if not self._status_visible:
             return
-        cx = self.width // 2
+        # Center on the primary display rather than straddling a multi-monitor bezel
+        cx = max(120, min(self.width - 120, -self.origin_x + self.primary_w // 2))
+        cy = max(20, min(self.height - 20, -self.origin_y + 24))
         text = self._status_text[:92]
         pad_x = 18
         text_id = self.canvas.create_text(
             cx,
-            24,
+            cy,
             text=text,
             fill="#f8fafc",
             font=("Segoe UI", 10, "bold"),
@@ -220,8 +311,16 @@ class SkydiveOverlayHUD:
         if not t:
             return
 
-        x = max(12, min(self.width - 12, int(t.get("x", 0))))
-        y = max(12, min(self.height - 12, int(t.get("y", 0))))
+        lx, ly = screen_to_canvas(
+            int(t.get("x", 0)),
+            int(t.get("y", 0)),
+            self.origin_x,
+            self.origin_y,
+            self.width,
+            self.height,
+            pad=12,
+        )
+        x, y = int(round(lx)), int(round(ly))
         color = str(t.get("color") or "#14b8a6")
         label = str(t.get("label") or "").strip()[:88]
         mode = str(t.get("mode") or "act").upper()
@@ -272,10 +371,125 @@ class SkydiveOverlayHUD:
                 )
                 self.canvas.tag_lower(rect, tid)
 
+    def _glide_cursor_to(
+        self,
+        x: int,
+        y: int,
+        *,
+        label: str = "",
+        color: str = "#10b981",
+        ttl_ms: int | None = None,
+        now: float | None = None,
+    ) -> None:
+        ts = time.monotonic() if now is None else now
+        cx, cy = screen_to_canvas(x, y, self.origin_x, self.origin_y, self.width, self.height, pad=4)
+        if not self._cursor_visible:
+            # Start glide subtly offset near target so cursor doesn't fly across entire monitor from corner
+            self._cursor_x = max(12.0, min(float(self.width - 12), cx - 42.0))
+            self._cursor_y = max(12.0, min(float(self.height - 12), cy + 28.0))
+        self._cursor_sx = self._cursor_x
+        self._cursor_sy = self._cursor_y
+        self._cursor_tx = cx
+        self._cursor_ty = cy
+        self._cursor_move_start = ts
+        self._cursor_label = (label or "").strip()[:56]
+        self._cursor_color = color or "#10b981"
+        self._cursor_visible = True
+        eff_ttl = int(ttl_ms) if ttl_ms is not None else DEFAULT_CURSOR_TTL_MS
+        self._cursor_expires_at = (ts + eff_ttl / 1000.0) if eff_ttl > 0 else None
+
+    def _draw_ripples(self, now: float) -> None:
+        self.canvas.delete("ai_ripple")
+        alive: list[dict[str, Any]] = []
+        for rp in self._ripples:
+            age = now - rp["start"]
+            if age < 0:
+                alive.append(rp)
+                continue
+            if age >= RIPPLE_DURATION_S:
+                continue
+            prog = _ease_out_cubic(age / RIPPLE_DURATION_S)
+            rad = 6 + prog * 34
+            rx, ry = rp["x"], rp["y"]
+            width = max(1, int(round(3.0 * (1.0 - prog) + 0.5)))
+            self.canvas.create_oval(
+                rx - rad,
+                ry - rad,
+                rx + rad,
+                ry + rad,
+                outline=rp["color"],
+                width=width,
+                tags="ai_ripple",
+            )
+            alive.append(rp)
+        self._ripples = alive
+
+    def _draw_ai_cursor(self, now: float) -> None:
+        self.canvas.delete("ai_cursor")
+        if not self._cursor_visible:
+            return
+        nx, ny, _done = compute_cursor_position(
+            self._cursor_sx,
+            self._cursor_sy,
+            self._cursor_tx,
+            self._cursor_ty,
+            now - self._cursor_move_start,
+        )
+        self._cursor_x, self._cursor_y = nx, ny
+        x, y = int(round(nx)), int(round(ny))
+        color = self._cursor_color
+
+        # Crisp external AI pointer arrow (distinct from user's Windows cursor)
+        pts = [
+            x, y,
+            x, y + 22,
+            x + 6, y + 17,
+            x + 11, y + 25,
+            x + 15, y + 23,
+            x + 10, y + 15,
+            x + 17, y + 15,
+        ]
+        self.canvas.create_polygon(
+            pts,
+            fill="#0b1220",
+            outline=color,
+            width=2,
+            tags="ai_cursor",
+        )
+        # Small tip glow dot
+        self.canvas.create_oval(x - 2, y - 2, x + 2, y + 2, fill="#ffffff", outline=color, width=1, tags="ai_cursor")
+
+        tag_text = f"Skydive · {self._cursor_label}" if self._cursor_label else "Skydive AI"
+        lx = x + 20 if x < self.width - 220 else x - 110
+        ly = y + 22 if y < self.height - 60 else y - 16
+        tid = self.canvas.create_text(
+            lx,
+            ly,
+            text=tag_text,
+            fill="#f8fafc",
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+            tags="ai_cursor",
+        )
+        bb = self.canvas.bbox(tid)
+        if bb:
+            bg = self.canvas.create_rectangle(
+                bb[0] - 8,
+                bb[1] - 4,
+                bb[2] + 8,
+                bb[3] + 4,
+                fill="#0b1220",
+                outline=color,
+                width=1,
+                tags="ai_cursor",
+            )
+            self.canvas.tag_lower(bg, tid)
+
     def _tick(self) -> None:
         now = time.monotonic()
         redraw_status = False
         redraw_target = False
+        redraw_cursor = False
         try:
             while True:
                 msg = self.cmd_queue.get_nowait()
@@ -299,7 +513,51 @@ class SkydiveOverlayHUD:
                     ttl = msg.get("ttl_ms")
                     ttl_ms = int(ttl) if ttl is not None else DEFAULT_TARGET_TTL_MS
                     self._target_expires_at = (now + ttl_ms / 1000.0) if ttl_ms > 0 else None
+                    # Also glide the external AI cursor to every target automatically
+                    self._glide_cursor_to(
+                        int(msg.get("x", 0)),
+                        int(msg.get("y", 0)),
+                        label=str(msg.get("label") or ""),
+                        color=str(msg.get("color") or "#10b981"),
+                        ttl_ms=ttl_ms,
+                        now=now,
+                    )
                     redraw_target = True
+                    redraw_cursor = True
+                elif cmd == "cursor_move":
+                    self._glide_cursor_to(
+                        int(msg.get("x", 0)),
+                        int(msg.get("y", 0)),
+                        label=str(msg.get("label") or ""),
+                        color=str(msg.get("color") or "#10b981"),
+                        ttl_ms=msg.get("ttl_ms"),
+                        now=now,
+                    )
+                    redraw_cursor = True
+                elif cmd == "cursor_click":
+                    raw_x = int(msg.get("x", 0))
+                    raw_y = int(msg.get("y", 0))
+                    cx_f, cy_f = screen_to_canvas(raw_x, raw_y, self.origin_x, self.origin_y, self.width, self.height, pad=4)
+                    cx, cy = int(round(cx_f)), int(round(cy_f))
+                    btn = str(msg.get("button") or "left").lower()
+                    col = "#f59e0b" if btn == "right" else str(msg.get("color") or "#10b981")
+                    self._glide_cursor_to(
+                        raw_x,
+                        raw_y,
+                        label=str(msg.get("label") or f"{btn.title()} click"),
+                        color=col,
+                        ttl_ms=msg.get("ttl_ms"),
+                        now=now,
+                    )
+                    self._ripples.append({"x": cx, "y": cy, "start": now, "color": col})
+                    if btn == "double":
+                        self._ripples.append({"x": cx, "y": cy, "start": now + 0.12, "color": col})
+                    redraw_cursor = True
+                elif cmd == "cursor_clear":
+                    self._cursor_visible = False
+                    self._cursor_expires_at = None
+                    self._ripples.clear()
+                    redraw_cursor = True
                 elif cmd == "clear_target":
                     self._current_target = None
                     self._target_expires_at = None
@@ -309,8 +567,12 @@ class SkydiveOverlayHUD:
                     self._target_expires_at = None
                     self._status_visible = False
                     self._status_expires_at = None
+                    self._cursor_visible = False
+                    self._cursor_expires_at = None
+                    self._ripples.clear()
                     redraw_target = True
                     redraw_status = True
+                    redraw_cursor = True
         except queue.Empty:
             pass
 
@@ -322,8 +584,17 @@ class SkydiveOverlayHUD:
             self._status_visible = False
             self._status_expires_at = None
             redraw_status = True
+        if self._cursor_expires_at is not None and now >= self._cursor_expires_at:
+            self._cursor_visible = False
+            self._cursor_expires_at = None
+            redraw_cursor = True
 
-        need_visible = bool(self._status_visible or self._current_target is not None)
+        need_visible = bool(
+            self._status_visible
+            or self._current_target is not None
+            or self._cursor_visible
+            or self._ripples
+        )
         if not need_visible:
             self._set_visible(False)
             self.root.after(200, self._tick)
@@ -335,8 +606,12 @@ class SkydiveOverlayHUD:
         if redraw_target or self._current_target is not None:
             self._pulse_phase += 1
             self._draw_target()
+        if redraw_cursor or self._cursor_visible or self._ripples:
+            self._draw_ripples(now)
+            self._draw_ai_cursor(now)
 
-        self.root.after(55, self._tick)
+        animating = bool(self._ripples or (self._cursor_visible and (now - self._cursor_move_start) < CURSOR_GLIDE_DURATION_S))
+        self.root.after(33 if animating else 55, self._tick)
 
     def run(self) -> None:
         self.root.mainloop()

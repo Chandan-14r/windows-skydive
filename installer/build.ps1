@@ -10,8 +10,14 @@ try {
             --hidden-import app.main --hidden-import uvicorn.protocols.http.h11_impl `
             --hidden-import uvicorn.protocols.websockets.websockets_sansio_impl --hidden-import uvicorn.lifespan.on `
             --hidden-import uvicorn.loops.asyncio --hidden-import pynput.keyboard._win32 `
-            --hidden-import pynput.mouse._win32 --collect-data rapidocr_onnxruntime `
-            --collect-binaries onnxruntime --collect-submodules comtypes --exclude-module comtypes.test `
+            --hidden-import pynput.mouse._win32 --hidden-import rapidfuzz `
+            --hidden-import rapidfuzz.fuzz --hidden-import rapidfuzz.process `
+            --hidden-import app.services.skydive_social_poster `
+            --hidden-import app.services.skydive_alarms `
+            --hidden-import app.services.skydive_smart_intent `
+            --collect-data rapidocr_onnxruntime `
+            --collect-binaries onnxruntime --collect-submodules rapidfuzz `
+            --collect-submodules comtypes --exclude-module comtypes.test `
             --exclude-module pytest --exclude-module IPython launcher.py
         if ($LASTEXITCODE) { throw "Desktop build failed" }
     }

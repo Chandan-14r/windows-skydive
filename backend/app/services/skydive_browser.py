@@ -223,6 +223,14 @@ def safe_destination(url: str) -> bool:
 def parse_youtube_play(text: str) -> dict | None:
     """Recognize requests to play a video already visible on YouTube."""
     phrase = " ".join(text.strip().rstrip(".!?").split())
+    # Never hijack playback speed / media control commands as "play another video link"
+    if re.search(
+        r"\b(?:speed|faster|slower|playback|rate|pause|resume|mute|unmute|captions?|subtitles?|fullscreen|full\s+screen|volume)\b"
+        r"|\b\d+(?:\.\d+)?\s*x\b",
+        phrase,
+        re.I,
+    ):
+        return None
     phrase = re.sub(r"\byou tube\b", "youtube", phrase, flags=re.I)
     phrase = re.sub(r"^(?:please |(?:hey |ok )?(?:sky ?dive|veritas)[, ]+)", "", phrase, flags=re.I)
     phrase = re.sub(r"\byoutube (?:page|home ?page|tab|screen|search results?)$", "youtube", phrase, flags=re.I)

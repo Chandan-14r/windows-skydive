@@ -666,9 +666,21 @@ def click_mouse(
     button: str = "left",
     clicks: int = 1,
     duration: float = 0.0,
+    restore_cursor: bool = False,
 ) -> tuple[int, int]:
-    """OpenSky instant pointer alignment + atomic SendInput click(s) with guaranteed release."""
+    """OpenSky instant pointer alignment + atomic SendInput click(s) with guaranteed release.
+
+    When restore_cursor=True, the user's physical mouse is returned to its original
+    coordinates right after the click so Skydive behaves like an independent AI cursor.
+    """
     ensure_thread_dpi()
+    orig_pos: tuple[int, int] | None = None
+    if restore_cursor and x is not None and y is not None:
+        try:
+            orig_pos = get_cursor_pos()
+        except Exception:
+            orig_pos = None
+
     if x is not None and y is not None:
         move_mouse_smooth(int(x), int(y), duration=duration, steps=1)
     else:
@@ -678,23 +690,35 @@ def click_mouse(
     down_flag, up_flag = _button_flags(btn)
     dx, dy, abs_flag = _abs_mouse_coords(int(x), int(y))
     n_clicks = max(1, int(clicks))
-    for i in range(n_clicks):
-        with _input_state_lock:
-            _held_mouse_buttons.add(btn)
-        try:
-            if _send_inputs([_make_mouse_input(down_flag | abs_flag, dx, dy)]) != 1:
-                raise RuntimeError("Windows rejected mouse down.")
-            time.sleep(0.004)
-        finally:
+    try:
+        for i in range(n_clicks):
+            with _input_state_lock:
+                _held_mouse_buttons.add(btn)
             try:
-                if _send_inputs([_make_mouse_input(up_flag | abs_flag, dx, dy)]) != 1:
-                    raise RuntimeError("Windows rejected mouse up.")
+                if _send_inputs([_make_mouse_input(down_flag | abs_flag, dx, dy)]) != 1:
+                    raise RuntimeError("Windows rejected mouse down.")
+                time.sleep(0.004)
             finally:
-                with _input_state_lock:
-                    _held_mouse_buttons.discard(btn)
-        if i + 1 < n_clicks:
-            time.sleep(0.042)
-    return get_cursor_pos()
+                try:
+                    if _send_inputs([_make_mouse_input(up_flag | abs_flag, dx, dy)]) != 1:
+                        raise RuntimeError("Windows rejected mouse up.")
+                finally:
+                    with _input_state_lock:
+                        _held_mouse_buttons.discard(btn)
+            if i + 1 < n_clicks:
+                time.sleep(0.042)
+        clicked_pos = get_cursor_pos()
+    finally:
+        if orig_pos is not None:
+            try:
+                # Only restore if user did not move or hold their physical mouse during the click
+                cur_x, cur_y = get_cursor_pos()
+                near_target = abs(cur_x - int(x)) <= 12 and abs(cur_y - int(y)) <= 12
+                if near_target and not is_user_holding_keys_or_mouse():
+                    align_windows_pointer(orig_pos[0], orig_pos[1])
+            except Exception:
+                pass
+    return clicked_pos
 
 
 def mouse_down_at(x: int | None = None, y: int | None = None, button: str = "left") -> tuple[int, int]:

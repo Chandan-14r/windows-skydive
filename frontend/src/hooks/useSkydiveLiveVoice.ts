@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { connected, hosted } from "../hosting";
 import { api } from "../lib/api";
 import type { WhatsAppDraftItem } from "../lib/types";
 
@@ -155,9 +156,32 @@ export function getSpeechRecognitionCtor(): (new () => SpeechRecognitionInstance
   return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
 }
 
+export function formatSpeechErrorMessage(code?: string, lang?: string): string {
+  switch ((code || "").toLowerCase()) {
+    case "not-allowed":
+      return "Microphone access was blocked. Allow microphone permission in your browser's address bar and try again.";
+    case "service-not-allowed":
+      return "Speech recognition is disabled in this browser. Open windows-skydive.vercel.app in Chrome or Edge, or press Windows + H.";
+    case "network":
+      return "This browser can't reach its speech service (common in embedded browsers, Brave, or offline mode). Use Chrome/Edge, type below, or press Windows + H.";
+    case "audio-capture":
+      return "No microphone detected. Check your microphone connection and Windows sound settings.";
+    case "no-speech":
+      return "No speech heard. Tap Dictate and speak closer to your microphone.";
+    case "language-not-supported":
+      return `Speech language "${lang || "default"}" isn't supported by this browser. Switch Speech language in Settings or press Windows + H.`;
+    case "aborted":
+      return "";
+    default:
+      return "Speech recognition isn't available in this browser. Open in Chrome/Edge, type below, or press Windows + H.";
+  }
+}
+
 /** Dictation only edits a draft. It never enters the live command dispatcher. */
 export function useCommandDictation(enabled: boolean, draft: string, write: (text: string) => void, lang?: string) {
   const recognizer = useRef<SpeechRecognitionInstance | null>(null);
+  const recorderCleanup = useRef<(() => void) | null>(null);
+  const recorderStop = useRef<(() => void) | null>(null);
   const [dictating, setDictating] = useState(false);
   const [notice, setNotice] = useState("");
   useEffect(() => {
@@ -166,48 +190,158 @@ export function useCommandDictation(enabled: boolean, draft: string, write: (tex
       const current = recognizer.current;
       recognizer.current = null;
       current?.abort();
+      recorderCleanup.current?.();
+      recorderCleanup.current = null;
+      recorderStop.current = null;
     };
   }, [enabled]);
 
-  function toggleDictation() {
-    if (!enabled) return;
-    if (recognizer.current) {
-      recognizer.current.stop();
+  async function startBackendWavDictation(prefix: string, browserFallbackMsg: string) {
+    if (hosted && !connected()) {
+      setNotice(browserFallbackMsg);
       return;
     }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setNotice(browserFallbackMsg);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+      });
+      const AudioCtx = getAudioContextCtor();
+      const ctx = new AudioCtx();
+      if (ctx.state === "suspended") await ctx.resume();
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+      const chunks: Int16Array[] = [];
+      let stopped = false;
+
+      const teardown = () => {
+        try { processor.onaudioprocess = null; processor.disconnect(); } catch { /* ignore */ }
+        try { source.disconnect(); } catch { /* ignore */ }
+        try { silentGain.disconnect(); } catch { /* ignore */ }
+        for (const tr of stream.getTracks()) tr.stop();
+        void ctx.close().catch(() => undefined);
+      };
+
+      const finish = async () => {
+        if (stopped) return;
+        stopped = true;
+        window.clearTimeout(maxTimer);
+        recorderCleanup.current = null;
+        recorderStop.current = null;
+        teardown();
+        if (chunks.length < 2) {
+          setDictating(false);
+          setNotice("No speech captured. Tap Dictate and speak again.");
+          return;
+        }
+        setNotice("Transcribing...");
+        try {
+          const wavBlob = encodeWavFromInt16Chunks(chunks, 16000);
+          const data = await api.transcribeVoice(wavBlob);
+          const transcript = (data.transcript || "").trim();
+          if (transcript) {
+            write([prefix, transcript].filter(Boolean).join(" ").slice(0, 1500));
+            setNotice("Review or edit the text before running it.");
+          } else {
+            setNotice("No speech detected. Try speaking closer to your microphone.");
+          }
+        } catch (err) {
+          const status = (err as { status?: number })?.status;
+          if (status === 503) {
+            setNotice(browserFallbackMsg);
+          } else {
+            setNotice("Voice transcription failed. Try Chrome/Edge, type below, or press Windows + H.");
+          }
+        } finally {
+          setDictating(false);
+        }
+      };
+
+      const maxTimer = window.setTimeout(() => { void finish(); }, 10000);
+      processor.onaudioprocess = (e) => {
+        if (stopped) return;
+        const f32 = e.inputBuffer.getChannelData(0);
+        const pcm16 = float32ToInt16Resampled(f32, ctx.sampleRate, 16000);
+        if (chunks.length < 180) chunks.push(pcm16);
+      };
+      source.connect(processor);
+      processor.connect(silentGain);
+      silentGain.connect(ctx.destination);
+      recorderCleanup.current = () => {
+        if (stopped) return;
+        stopped = true;
+        window.clearTimeout(maxTimer);
+        teardown();
+      };
+      recorderStop.current = () => { void finish(); };
+      setDictating(true);
+      setNotice("Recording via desktop voice fallback… Tap Stop when done.");
+    } catch (err) {
+      const name = (err as { name?: string })?.name || "";
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        setNotice(formatSpeechErrorMessage("not-allowed"));
+      } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+        setNotice(formatSpeechErrorMessage("audio-capture"));
+      } else {
+        setNotice(browserFallbackMsg);
+      }
+      setDictating(false);
+    }
+  }
+
+  function startBrowserRecognition(prefix: string, targetLang: string, retriedFallbackLang: boolean) {
     const Ctor = getSpeechRecognitionCtor();
-    const fallback = "Speech unavailable. Allow microphone access, use your keyboard or press Windows + H.";
+    const unsupportedMsg = "Your browser doesn't support built-in speech recognition. Use Chrome or Edge, or press Windows + H.";
     if (!Ctor) {
-      setNotice(fallback);
+      void startBackendWavDictation(prefix, unsupportedMsg);
       return;
     }
-    const prefix = draft.trimEnd();
+    let capturedAny = false;
     try {
       const rec = new Ctor();
       recognizer.current = rec;
-      rec.lang = lang && lang !== "auto" ? lang : (navigator.language || "en-IN");
+      rec.lang = targetLang;
       rec.continuous = false;
       rec.interimResults = true;
       rec.onresult = (event) => {
         if (recognizer.current !== rec) return;
         const parts = [prefix];
+        let heard = "";
         for (let i = 0; i < event.results.length; i++) {
-          parts.push(event.results[i][0].transcript.trim());
+          const piece = event.results[i][0].transcript.trim();
+          if (piece) heard += piece;
+          parts.push(piece);
         }
+        if (heard) capturedAny = true;
         write(parts.filter(Boolean).join(" ").slice(0, 1500));
       };
-      rec.onerror = () => {
-        if (recognizer.current === rec) {
-          setNotice(fallback);
-          setDictating(false);
-          recognizer.current = null;
+      rec.onerror = (ev) => {
+        if (recognizer.current !== rec) return;
+        const code = (ev?.error || "").toLowerCase();
+        recognizer.current = null;
+        if (code === "language-not-supported" && !retriedFallbackLang && targetLang.toLowerCase() !== "en-us") {
+          startBrowserRecognition(prefix, "en-US", true);
+          return;
         }
+        if (code === "network" || code === "service-not-allowed") {
+          setDictating(false);
+          void startBackendWavDictation(prefix, formatSpeechErrorMessage(code, targetLang));
+          return;
+        }
+        const msg = formatSpeechErrorMessage(code, targetLang);
+        if (msg) setNotice(msg);
+        setDictating(false);
       };
       rec.onend = () => {
         if (recognizer.current !== rec) return;
         recognizer.current = null;
         setDictating(false);
-        setNotice("Review or edit the text before running it.");
+        setNotice(capturedAny ? "Review or edit the text before running it." : "No speech detected. Try again or type your command.");
       };
       setNotice("");
       rec.start();
@@ -215,8 +349,23 @@ export function useCommandDictation(enabled: boolean, draft: string, write: (tex
     } catch {
       recognizer.current = null;
       setDictating(false);
-      setNotice(fallback);
+      void startBackendWavDictation(prefix, formatSpeechErrorMessage("service-not-allowed", targetLang));
     }
+  }
+
+  function toggleDictation() {
+    if (!enabled) return;
+    if (recorderStop.current) {
+      recorderStop.current();
+      return;
+    }
+    if (recognizer.current) {
+      recognizer.current.stop();
+      return;
+    }
+    const prefix = draft.trimEnd();
+    const targetLang = lang && lang !== "auto" ? lang : (navigator.language || "en-IN");
+    startBrowserRecognition(prefix, targetLang, false);
   }
   return { dictating, notice, toggleDictation };
 }
@@ -364,6 +513,15 @@ class VeritasPcmCaptureProcessor extends AudioWorkletProcessor {
 }
 registerProcessor("veritas-pcm-capture", VeritasPcmCaptureProcessor);
 `;
+
+let cachedWorkletBlobUrl: string | null = null;
+function getWorkletBlobUrl(): string {
+  if (!cachedWorkletBlobUrl) {
+    const blob = new Blob([WORKLET_CODE], { type: "application/javascript" });
+    cachedWorkletBlobUrl = URL.createObjectURL(blob);
+  }
+  return cachedWorkletBlobUrl;
+}
 
 export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
   const { speedTier = "fast", voicePreset = "Puck", isActRunning = false, onSessionLaunched, onAborted, onOpenCameraRps } = options;
@@ -660,27 +818,18 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
     vadBusyRef.current = true;
     try {
       const wavBlob = encodeWavFromInt16Chunks(chunks, 16000);
-
-
-      const res = await fetch("/api/skydive/voice/transcribe", {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "audio/wav" },
-        body: wavBlob,
-      });
-      if (!res.ok) {
-        setError(res.status === 503
-          ? "Browser speech recognition unavailable. Configure Gemini or use typed commands."
-          : "Unable to transcribe voice. Try again or use typed commands.");
-        return;
-      }
-      const data = (await res.json()) as VoiceIntentResponse;
+      const data = await api.transcribeVoice(wavBlob) as VoiceIntentResponse;
       const transcript = (data.transcript || "").trim();
       if (transcript && vadActiveRef.current && !intentionalCloseRef.current) {
         await executeFallbackCommand(transcript, data.intent);
       }
-    } catch {
-      // keep fallback loop alive
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 503) {
+        setError("Browser speech recognition unavailable. Configure Gemini, Groq, or OpenAI, or use typed commands.");
+      } else if (status && status >= 400) {
+        setError("Unable to transcribe voice. Try again or use typed commands.");
+      }
     } finally {
       vadBusyRef.current = false;
     }
@@ -823,10 +972,10 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
         }
         workletNodeRef.current = null;
       }
-      if (workletUrlRef.current) {
+      if (workletUrlRef.current && workletUrlRef.current !== cachedWorkletBlobUrl) {
         URL.revokeObjectURL(workletUrlRef.current);
-        workletUrlRef.current = null;
       }
+      workletUrlRef.current = null;
 
       if (procNodeRef.current) {
         try {
@@ -939,106 +1088,7 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
     setModelTranscript("");
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-        },
-      });
-      if (intentionalCloseRef.current) {
-        for (const tr of stream.getTracks()) tr.stop();
-        return;
-      }
-      mediaStreamRef.current = stream;
-
-      // Use native device sampleRate (never force 16000Hz which throws on Windows Realtek/Bluetooth drivers)
-      const AudioCtx = getAudioContextCtor();
-      const micCtx = new AudioCtx();
-      micCtxRef.current = micCtx;
-      if (micCtx.state === "suspended") {
-        await micCtx.resume();
-      }
-
-      const handleMicFloat32 = (f32: Float32Array) => {
-        const ws = wsRef.current;
-        const pcm16 = float32ToInt16Resampled(f32, micCtx.sampleRate, 16000);
-
-        if (liveReadyRef.current && ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "audio", data: int16ToBase64(pcm16) }));
-          return;
-        }
-
-        if (fallbackModeRef.current && vadActiveRef.current && !vadBusyRef.current) {
-          if (speakingRef.current || performance.now() - lastSpokeAtRef.current < 450) {
-            return;
-          }
-          let sumSq = 0;
-          for (let i = 0; i < f32.length; i++) sumSq += f32[i] * f32[i];
-          const rms = Math.sqrt(sumSq / Math.max(1, f32.length));
-          const now = performance.now();
-
-          if (rms > 0.01) {
-            if (!vadSpeechSeenRef.current) {
-              vadSpeechSeenRef.current = true;
-              vadStartedAtRef.current = now;
-              clearTranscriptTimer();
-              setUserTranscript("Listening...");
-            }
-            vadLastSpeechAtRef.current = now;
-            if (vadPcmChunksRef.current.length < 180) {
-              vadPcmChunksRef.current.push(pcm16);
-            }
-          } else if (vadSpeechSeenRef.current) {
-            if (vadPcmChunksRef.current.length < 180) {
-              vadPcmChunksRef.current.push(pcm16);
-            }
-            if (now - vadLastSpeechAtRef.current > 1150 || now - vadStartedAtRef.current > 10000) {
-              void flushVadClip();
-            }
-          }
-        }
-      };
-
-      const source = micCtx.createMediaStreamSource(stream);
-      const silentGain = micCtx.createGain();
-      silentGain.gain.value = 0;
-
-      let workletAttached = false;
-      if (typeof AudioWorkletNode !== "undefined" && micCtx.audioWorklet) {
-        try {
-          const blob = new Blob([WORKLET_CODE], { type: "application/javascript" });
-          const blobUrl = URL.createObjectURL(blob);
-          workletUrlRef.current = blobUrl;
-          await micCtx.audioWorklet.addModule(blobUrl);
-          const workletNode = new AudioWorkletNode(micCtx, "veritas-pcm-capture");
-          workletNode.port.onmessage = (ev) => {
-            if (ev.data instanceof Float32Array) {
-              handleMicFloat32(ev.data);
-            }
-          };
-          source.connect(workletNode);
-          workletNode.connect(silentGain);
-          silentGain.connect(micCtx.destination);
-          workletNodeRef.current = workletNode;
-          workletAttached = true;
-        } catch {
-          workletAttached = false;
-        }
-      }
-
-      if (!workletAttached) {
-        const processor = micCtx.createScriptProcessor(4096, 1, 1);
-        procNodeRef.current = processor;
-        processor.onaudioprocess = (e) => {
-          handleMicFloat32(e.inputBuffer.getChannelData(0));
-        };
-        source.connect(processor);
-        processor.connect(silentGain);
-        silentGain.connect(micCtx.destination);
-      }
-
+      // Open WebSocket IMMEDIATELY in parallel with getUserMedia() so there is no serial waterfall
       const ws = new WebSocket(api.getSkydiveLiveWsUrl(speedTierRef.current, voicePresetRef.current));
       wsRef.current = ws;
 
@@ -1049,9 +1099,9 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
           } catch {
             // ignore
           }
-          startFallbackRecognizer("Gemini Live handshake timed out");
+          startFallbackRecognizer("Gemini Live slow — switched to fast local mic");
         }
-      }, 10000);
+      }, 4000);
 
       ws.onmessage = (ev) => {
         try {
@@ -1185,6 +1235,111 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
           startFallbackRecognizer("Live WS closed");
         }
       };
+
+      // Initialize microphone + AudioContext + cached AudioWorklet in parallel with WS handshake
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      });
+      if (intentionalCloseRef.current) {
+        for (const tr of stream.getTracks()) tr.stop();
+        return;
+      }
+      mediaStreamRef.current = stream;
+
+      // Use native device sampleRate (never force 16000Hz which throws on Windows Realtek/Bluetooth drivers)
+      const AudioCtx = getAudioContextCtor();
+      const micCtx = new AudioCtx();
+      micCtxRef.current = micCtx;
+      if (micCtx.state === "suspended") {
+        void micCtx.resume().catch(() => undefined);
+      }
+
+      const handleMicFloat32 = (f32: Float32Array) => {
+        const activeWs = wsRef.current;
+        const pcm16 = float32ToInt16Resampled(f32, micCtx.sampleRate, 16000);
+
+        if (liveReadyRef.current && activeWs && activeWs.readyState === WebSocket.OPEN) {
+          activeWs.send(JSON.stringify({ type: "audio", data: int16ToBase64(pcm16) }));
+          return;
+        }
+
+        if (fallbackModeRef.current && vadActiveRef.current && !vadBusyRef.current) {
+          if (speakingRef.current || performance.now() - lastSpokeAtRef.current < 450) {
+            return;
+          }
+          let sumSq = 0;
+          for (let i = 0; i < f32.length; i++) sumSq += f32[i] * f32[i];
+          const rms = Math.sqrt(sumSq / Math.max(1, f32.length));
+          const now = performance.now();
+
+          if (rms > 0.01) {
+            if (!vadSpeechSeenRef.current) {
+              vadSpeechSeenRef.current = true;
+              vadStartedAtRef.current = now;
+              clearTranscriptTimer();
+              setUserTranscript("Listening...");
+            }
+            vadLastSpeechAtRef.current = now;
+            if (vadPcmChunksRef.current.length < 180) {
+              vadPcmChunksRef.current.push(pcm16);
+            }
+          } else if (vadSpeechSeenRef.current) {
+            if (vadPcmChunksRef.current.length < 180) {
+              vadPcmChunksRef.current.push(pcm16);
+            }
+            if (now - vadLastSpeechAtRef.current > 1150 || now - vadStartedAtRef.current > 10000) {
+              void flushVadClip();
+            }
+          }
+        }
+      };
+
+      const source = micCtx.createMediaStreamSource(stream);
+      const silentGain = micCtx.createGain();
+      silentGain.gain.value = 0;
+
+      let workletAttached = false;
+      if (typeof AudioWorkletNode !== "undefined" && micCtx.audioWorklet) {
+        try {
+          const blobUrl = getWorkletBlobUrl();
+          workletUrlRef.current = blobUrl;
+          await micCtx.audioWorklet.addModule(blobUrl);
+          if (intentionalCloseRef.current) return;
+          const workletNode = new AudioWorkletNode(micCtx, "veritas-pcm-capture");
+          workletNode.port.onmessage = (ev) => {
+            if (ev.data instanceof Float32Array) {
+              handleMicFloat32(ev.data);
+            }
+          };
+          source.connect(workletNode);
+          workletNode.connect(silentGain);
+          silentGain.connect(micCtx.destination);
+          workletNodeRef.current = workletNode;
+          workletAttached = true;
+        } catch {
+          workletAttached = false;
+        }
+      }
+
+      if (!workletAttached) {
+        const processor = micCtx.createScriptProcessor(4096, 1, 1);
+        procNodeRef.current = processor;
+        processor.onaudioprocess = (e) => {
+          handleMicFloat32(e.inputBuffer.getChannelData(0));
+        };
+        source.connect(processor);
+        processor.connect(silentGain);
+        silentGain.connect(micCtx.destination);
+      }
+
+      if (!liveReadyRef.current && !fallbackModeRef.current && !intentionalCloseRef.current) {
+        setStatusMessage("Mic ready — finalizing voice connection...");
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Microphone permission required for Live Voice Pilot.";
       setError(msg);

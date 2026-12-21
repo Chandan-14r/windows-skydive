@@ -497,7 +497,7 @@ def _handle_whatsapp_write(
             "reason": typed_res.get("warning") or "WhatsApp input interrupted.",
         }
 
-    if confirm_whatsapp or require_safety_confirmations:
+    if confirm_whatsapp:
         try:
             from app.services import skydive_engine
 
@@ -579,7 +579,7 @@ def insert_text_anywhere(
     clear_before: bool = False,
     press_enter: bool = False,
     hide_overlay_first: bool = True,
-    confirm_whatsapp: bool = True,
+    confirm_whatsapp: bool = False,
     require_safety_confirmations: bool = True,
     hide_overlay_cb: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
