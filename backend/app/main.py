@@ -15,7 +15,7 @@ from app.config import PROJECT_ROOT, settings
 from app.db.database import init_db
 from app.services.camera_rps import release_webcam_sync
 import os
-from app.services import skydive_alarms, skydive_grounding
+from app.services import skydive_alarms, skydive_grounding, skydive_proactive, skydive_research, skydive_routines
 from app.services.skydive_engine import (
     abort_all_active_sessions,
     overlay_controller,
@@ -36,9 +36,17 @@ async def lifespan(_app: FastAPI):
     reconcile_interrupted_skydive_sessions()
     if "PYTEST_CURRENT_TEST" not in os.environ:
         skydive_alarms.start_alarm_scheduler()
+        skydive_routines.register_host(
+            start_research=lambda topic: skydive_research.start_task(topic, run_async=True)
+        )
+        skydive_proactive.start_scheduler()
+        skydive_routines.start_scheduler()
         skydive_grounding.warm_rapidocr_async()
+        overlay_controller.warm_up()
     logger.info("Windows Skydive backend ready.")
     yield
+    skydive_routines.stop_scheduler()
+    skydive_proactive.stop_scheduler()
     skydive_alarms.stop_alarm_scheduler()
     abort_all_active_sessions("Server shutting down")
     overlay_controller.shutdown()

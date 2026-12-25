@@ -253,13 +253,54 @@ def _score_target_match(candidate_name: str, query: str) -> float:
     return 0.0
 
 
+_CLICK_FILLER_WORDS = frozenset({
+    "the", "a", "an", "my", "this", "that", "section", "tab", "icon",
+    "button", "btn", "link", "bar", "area", "option", "item", "page", "panel",
+})
+_HREF_ALIASES: dict[str, tuple[str, ...]] = {
+    "reel": ("/reels", "/reel/"),
+    "reels": ("/reels", "/reel/"),
+    "message": ("/direct/inbox", "/direct/", "/messages"),
+    "messages": ("/direct/inbox", "/direct/", "/messages"),
+    "dm": ("/direct/inbox", "/direct/", "/messages"),
+    "dms": ("/direct/inbox", "/direct/", "/messages"),
+    "inbox": ("/direct/inbox", "/inbox", "/messages"),
+    "explore": ("/explore",),
+    "search": ("/explore", "/search"),
+    "notification": ("/notifications", "/activity"),
+    "notifications": ("/notifications", "/activity"),
+    "profile": ("/profile",),
+    "home": ("/home",),
+    "short": ("/shorts",),
+    "shorts": ("/shorts",),
+}
+
+
+def _stem_token(tok: str) -> str:
+    if len(tok) > 4 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
+        return tok[:-1]
+    return tok
+
+
 def choose_screen_target(items: list[dict], query: str) -> dict | None:
-    """Return only a unique visible label. Never infer a target from the closest spelling."""
+    """Resolve a unique visible control with whole-word, singular/plural, filler-strip & href support."""
     def normalize(text):
-        return " ".join(re.findall(r"\w+|[+#]", text.casefold()))
-    key = normalize(query)
-    if not key:
+        return " ".join(re.findall(r"\w+|[+#]", str(text or "").casefold()))
+
+    raw_key = normalize(query)
+    if not raw_key:
         return None
+    # Strip natural UI filler words ("reel section" -> "reel", "Messages tab" -> "messages")
+    stripped_tokens = [t for t in raw_key.split() if t not in _CLICK_FILLER_WORDS]
+    key = " ".join(stripped_tokens) if stripped_tokens else raw_key
+    key_tokens = [t for t in key.split() if len(t) >= 2] or key.split()
+    key_stems = [_stem_token(t) for t in key_tokens]
+    href_patterns = _HREF_ALIASES.get(key, ()) or (
+        _HREF_ALIASES.get(key_stems[0], ()) if len(key_stems) == 1 else ()
+    )
+
     ranked = []
     for item in items:
         if item.get("source") == "rapidocr" and item.get("score", 0) < .85:
@@ -267,15 +308,36 @@ def choose_screen_target(items: list[dict], query: str) -> dict | None:
         if not item.get("enabled", True) or item.get("control_type") == "document":
             continue
         name = normalize(item.get("name", ""))
-        if not name or not 0 < item["norm_x"] < 999 or not 0 < item["norm_y"] < 999:
+        href = str(item.get("href") or "").lower()
+        if not 0 < int(item.get("norm_x") or 0) < 999 or not 0 < int(item.get("norm_y") or 0) < 999:
             continue
-        if name == key:
+        if not name and not href:
+            continue
+        name_tokens = name.split() if name else []
+        name_stems = {_stem_token(t) for t in name_tokens}
+        score = 0.0
+        if name and (name == raw_key or name == key):
             score = 1.0
-        elif re.fullmatch(re.escape(key) + r" \d+", name):
-            score = .95
-        elif len(key) >= 3 and name.startswith(key + " "):
-            score = .85
-        else:
+        elif name and (
+            re.fullmatch(re.escape(key) + r" \d+", name)
+            or re.fullmatch(re.escape(raw_key) + r" \d+", name)
+        ):
+            score = 0.96
+        elif name and len(key_tokens) == 1 and len(name_tokens) == 1 and _stem_token(name_tokens[0]) == key_stems[0]:
+            score = 0.95
+        elif href and href_patterns and any(pat in href for pat in href_patterns):
+            score = 0.91
+        elif name and len(key) >= 3 and name.startswith(key + " "):
+            score = 0.86
+        elif name and len(key) >= 4 and re.search(rf"\b{re.escape(key)}\b", name):
+            # Whole-word phrase match prevents matching "Follow" inside "Unfollow"
+            score = 0.82
+        elif name and len(key_stems) >= 2:
+            hits = sum(1 for st in key_stems if st in name_stems)
+            ratio = hits / len(key_stems)
+            if hits >= 2 and ratio >= 0.72:
+                score = 0.74 + (ratio * 0.06)
+        if score <= 0.0:
             continue
         ranked.append((score, item))
     if not ranked:
@@ -283,6 +345,13 @@ def choose_screen_target(items: list[dict], query: str) -> dict | None:
     best = max(score for score, _ in ranked)
     matches = [item for score, item in ranked if score == best]
     if len(matches) != 1:
+        # Prefer shorter exact control label when a link and its icon wrapper share the exact same spot
+        uniq_spots: dict[tuple[int, int], dict] = {}
+        for m in matches:
+            spot = (int(m["norm_x"]) // 18, int(m["norm_y"]) // 18)
+            uniq_spots.setdefault(spot, m)
+        if len(uniq_spots) == 1:
+            return {**next(iter(uniq_spots.values())), "score": best}
         return {"ambiguous": True}
     return {**matches[0], "score": best}
 
@@ -324,13 +393,20 @@ def verified_model_target(items: list[dict], x, y, *, typing: bool = False) -> d
 def find_screen_target_sync(query: str, image_bytes: bytes, screen_w: int, screen_h: int,
                             *, allow_taskbar: bool = False) -> dict | None:
     if not image_bytes:
-        items = skydive_perception.capture_uia_controls_sync(max_items=168, timeout_sec=.8,
+        items = skydive_perception.capture_uia_controls_sync(max_items=260, timeout_sec=.95,
                                                               foreground_only=not allow_taskbar)
         hit = choose_screen_target([i for i in items if allow_taskbar or i["source"] == "foreground"], query)
-        if not hit and not allow_taskbar and any(i.get("control_type") == "hyperlink" for i in items):
-            # Chrome's tab strip and toolbar live outside the renderer.
-            controls = skydive_perception.capture_uia_controls_sync(max_items=168, timeout_sec=.65)
-            hit = choose_screen_target([i for i in controls if i["source"] == "foreground"], query)
+        if not hit and not allow_taskbar:
+            # Scan browser hyperlinks WITH href metadata so icon-only sidebars (Instagram Reels/Messages, X nav) match!
+            fg = skydive_win32.get_foreground_window_info()
+            proc = str(fg.get("process_name") or "").lower()
+            if proc in ("msedge.exe", "chrome.exe", "firefox.exe", "brave.exe"):
+                links = skydive_perception.capture_uia_controls_sync(max_items=260, timeout_sec=.95, browser_links=True)
+                hit = choose_screen_target([i for i in links if i["source"] == "foreground"], query)
+            if not hit and any(i.get("control_type") == "hyperlink" for i in items):
+                # Chrome's tab strip and toolbar live outside the renderer.
+                controls = skydive_perception.capture_uia_controls_sync(max_items=200, timeout_sec=.65)
+                hit = choose_screen_target([i for i in controls if i["source"] == "foreground"], query)
         return hit
     fg = skydive_win32.get_foreground_window_info()
     boxes = _run_selective_ocr_boxes(image_bytes, screen_w, screen_h,

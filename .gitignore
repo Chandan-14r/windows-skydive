@@ -6,6 +6,16 @@ backend/data/*.db-*
 backend/data/skydive_frames/
 backend/data/app_catalog_cache.json
 backend/data/alarms.json
+backend/data/memory.json
+backend/data/wake_word.json
+backend/data/proactive.json
+backend/data/routines.json
+backend/data/file_undo.json
+backend/data/plugins_config.json
+backend/data/research_tasks/
+backend/data/plugin_data/
+backend/data/plugins/
+backend/data/agents/
 backend/data/*.tmp
 
 # Python / Virtualenvs

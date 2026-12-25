@@ -20,7 +20,7 @@ import urllib.request
 from PIL import Image, ImageChops
 
 from app.config import settings
-from app.services import skydive_perception, skydive_win32
+from app.services import skydive_mark, skydive_perception, skydive_suite, skydive_win32
 
 logger = logging.getLogger(__name__)
 
@@ -124,9 +124,10 @@ _WINDOW_QUERY_ALIASES: dict[str, tuple[str, ...]] = {
     "command prompt": ("cmd", "windowsterminal", "terminal"),
     "cmd": ("cmd", "windowsterminal"),
     "powershell": ("powershell", "windowsterminal"),
-    "explorer": ("explorer", "file explorer"),
-    "file explorer": ("explorer", "file explorer"),
-    "files": ("explorer", "file explorer"),
+    "explorer": ("explorer", "file explorer", "file manager"),
+    "file explorer": ("explorer", "file explorer", "file manager"),
+    "file manager": ("explorer", "file explorer", "file manager"),
+    "files": ("explorer", "file explorer", "file manager"),
     "calculator": ("calculator", "calculatorapp", "calc"),
     "calc": ("calculator", "calculatorapp", "calc"),
     "notepad": ("notepad",),
@@ -485,6 +486,16 @@ def _parse_rules_os_skill(raw_goal: str) -> dict[str, Any] | None:
         return {"skill": "zoom_in", "args": {"steps": 2}}
 
     # --- 5. Window Management (Minimize, Maximize, Restore, Snap, Resize) ---
+    mark = skydive_mark.parse(low)
+    if mark:
+        if mark["action"] in ("snap_left", "snap_right") and not mark["target"] and not skydive_mark.installed():
+            return {"skill": mark["action"], "args": {}}
+        return {"skill": "mark_lviii", "args": mark}
+
+    suite = skydive_suite.parse_command(raw_goal)
+    if suite:
+        return {"skill": "mark_suite", "args": suite}
+
     if re.match(r"^(?:minimize\s+all|show\s+desktop|hide\s+all(?:\s+windows)?)$", low):
         return {"skill": "minimize_all", "args": {}}
 
@@ -751,6 +762,17 @@ def _parse_rules_os_skill(raw_goal: str) -> dict[str, Any] | None:
         "open task manager": "task_manager",
         "file explorer": "file_explorer",
         "open file explorer": "file_explorer",
+        "file manager": "file_explorer",
+        "open file manager": "file_explorer",
+        "windows explorer": "file_explorer",
+        "open windows explorer": "file_explorer",
+        "my files": "file_explorer",
+        "open my files": "file_explorer",
+        "open files": "file_explorer",
+        "my computer": "file_explorer",
+        "open my computer": "file_explorer",
+        "this pc": "file_explorer",
+        "open this pc": "file_explorer",
     }
     if low in simple_map:
         return {"skill": simple_map[low], "args": {}}
@@ -891,7 +913,14 @@ def parse_os_skill_intent(raw_goal: str, *, allow_ollama_router: bool = True) ->
     """Resolve an immediate local OS skill via rules (<1ms) or running offline Ollama (~550ms)."""
     ruled = _parse_rules_os_skill(raw_goal)
     if ruled is not None:
-        ruled["routed_by"] = "win32-rules"
+        if (ruled["skill"] in {"minimize", "maximize", "restore", "snap_left", "snap_right"}
+                and not ruled["args"].get("target") and skydive_mark.installed()):
+            ruled = {"skill": "mark_lviii", "args": {"action": ruled["skill"], "target": ""}}
+        ruled["routed_by"] = (
+            "mark-lviii" if ruled["skill"] == "mark_lviii"
+            else "mark-lviii-suite" if ruled["skill"] == "mark_suite"
+            else "win32-rules"
+        )
         return ruled
     if allow_ollama_router:
         return _route_via_ollama_offline(raw_goal)
@@ -935,6 +964,12 @@ def execute_os_skill_sync(
     """Execute one local OS skill synchronously via Win32 SendInput / ShowWindow / OS APIs."""
     skill = str(intent.get("skill") or "").strip().lower()
     args = dict(intent.get("args") or {})
+
+    if skill == "mark_lviii":
+        return skydive_mark.execute(args, abort_flag)
+
+    if skill == "mark_suite":
+        return skydive_suite.execute_command(args)
 
     if skill == "scroll":
         direction = str(args.get("direction") or "down").lower()
@@ -1001,8 +1036,10 @@ def execute_os_skill_sync(
 
     if skill == "minimize":
         target = str(args.get("target") or "").strip()
-        win = _find_matching_window(target, exclude_veritas=False) if target else _pick_visible_foreground_window()
+        win = _find_matching_window(target) if target else _pick_visible_foreground_window()
         hwnd = int(win.get("hwnd") or 0) if win else 0
+        if not hwnd:
+            return {"ok": False, "summary": "No matching window to minimize."}
         res = skydive_win32.window_show_command("minimize", hwnd=hwnd)
         title = str((win or {}).get("title") or "active window")[:48]
         return {"ok": bool(res.get("ok")), "action": "window_minimize", "summary": f"Minimized {title}.", "meta": res}
@@ -1013,10 +1050,11 @@ def execute_os_skill_sync(
 
     if skill == "maximize":
         target = str(args.get("target") or "").strip()
-        win = _find_matching_window(target, exclude_veritas=False) if target else _pick_non_veritas_foreground_or_browser()
+        win = _find_matching_window(target) if target else _pick_non_veritas_foreground_or_browser()
         hwnd = int(win.get("hwnd") or 0) if win else 0
-        if hwnd:
-            skydive_win32.window_show_command("focus", hwnd=hwnd)
+        if not hwnd:
+            return {"ok": False, "summary": "No matching window to maximize."}
+        skydive_win32.window_show_command("focus", hwnd=hwnd)
         res = skydive_win32.window_show_command("maximize", hwnd=hwnd)
         title = str((win or {}).get("title") or "active window")[:48]
         return {"ok": bool(res.get("ok")), "action": "window_maximize", "summary": f"Maximized {title}.", "meta": res}
@@ -1613,6 +1651,16 @@ def execute_os_skill_sync(
                 skydive_win32.window_show_command("focus", hwnd=int(win["hwnd"]))
         skydive_win32.send_hotkey(["ctrl", "s"])
         return {"ok": True, "action": "hotkey", "summary": f"Triggered save (Ctrl+S){' in ' + tgt if tgt else ''}.", "meta": {"keys": ["ctrl", "s"]}}
+
+    if skill == "file_explorer":
+        try:
+            if hasattr(skydive_win32, "allow_set_foreground"):
+                skydive_win32.allow_set_foreground(-1)
+            subprocess.Popen(["explorer.exe"])
+            return {"ok": True, "action": "launch_target", "summary": "Opened Windows File Explorer.", "meta": {"target": "explorer.exe"}}
+        except Exception:
+            skydive_win32.send_hotkey(["win", "e"])
+            return {"ok": True, "action": "hotkey", "summary": "Opened Windows File Explorer (Win+E).", "meta": {"keys": ["win", "e"]}}
 
     shortcut_table = {
         "copy": (["ctrl", "c"], "Copied selection (Ctrl+C)."),

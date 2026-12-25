@@ -8,6 +8,7 @@ import {
   ChevronDown,
   CircleHelp,
   FolderOpen,
+  Gauge,
   Github,
   House,
   Info,
@@ -71,6 +72,7 @@ import { ApiKeySetupModal } from "./ApiKeySetupModal";
 import { AppPacksDrawer } from "./AppPacksDrawer";
 import { CameraRpsArena } from "./CameraRpsArena";
 import { HotkeyRecorder } from "./HotkeyRecorder";
+import { MarkPanel } from "./MarkPanel";
 import { SocialStudioModal } from "./SocialStudioModal";
 import { CommandOverlay } from "./CommandOverlay";
 
@@ -150,6 +152,8 @@ function SkydiveFormattedText({ text }: { text: string }) {
 function friendlyModelLabel(raw?: string | null): string {
   const m = String(raw || "").toLowerCase();
   if (!m) return "";
+  if (m === "mark-lviii") return "Mark LVIII";
+  if (m === "mark-lviii-suite") return "Mark LVIII Suite";
   if (m.includes("universal-site")) return "Universal Site";
   if (m.includes("browser")) return "Browser";
   if (m.includes("youtube")) return "YouTube";
@@ -549,9 +553,19 @@ export function SkydiveView(_props: SkydiveViewProps) {
   const recordCommand = liveVoice.recordCommand;
   useEffect(() => {
     if (activeSession?.final_summary) {
-      recordCommand(activeSession.id, activeSession.goal, activeSession.final_summary);
+      const steps = activeSession.steps?.length ? activeSession.steps : liveSteps;
+      const lastLatency = steps.length ? steps[steps.length - 1]?.latency_ms : null;
+      const normStatus =
+        activeSession.status === "error" || activeSession.status === "aborted"
+          ? activeSession.status
+          : "completed";
+      recordCommand(activeSession.id, activeSession.goal, activeSession.final_summary, {
+        status: normStatus,
+        model: activeSession.model_used,
+        latencyMs: typeof lastLatency === "number" && lastLatency >= 0 ? lastLatency : null,
+      });
     }
-  }, [activeSession, recordCommand]);
+  }, [activeSession, liveSteps, recordCommand]);
   const busy = isRunning || Boolean(statusData?.act_running);
   const online = !statusQuery.isError && Boolean(statusData || setupData);
   const canRun = (online || webMode) && !busy && !dictating;
@@ -742,7 +756,14 @@ export function SkydiveView(_props: SkydiveViewProps) {
             : activeSession?.status === "completed"
               ? "Completed"
               : "Ready for commands";
-  const history = webMode ? webHistory.slice().reverse().flatMap(({text,reply},i)=>[
+  const history: Array<{
+    role: string;
+    id: string;
+    text: string;
+    status?: "completed" | "error" | "aborted";
+    model?: string;
+    latencyMs?: number | null;
+  }> = webMode ? webHistory.slice().reverse().flatMap(({text,reply},i)=>[
     {role:"user",id:"web-"+i,text}, {role:"assistant",id:"reply-"+i,text:reply}
   ]) : liveVoice.conversationHistory;
   const latest = history[history.length - 1];
@@ -812,6 +833,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
             {(
               [
                 ["Home", House],
+                ...(!hosted ? [["Mark LVIII", Gauge] as const] : []),
                 ["History", History],
                 ["Settings", Settings],
                 ["About", Info],
@@ -1211,13 +1233,13 @@ export function SkydiveView(_props: SkydiveViewProps) {
                     <p>Ask a question or command any app, site, or button on screen.</p>
                   </div>
                 </div>}
-                {history.map((turn, idx) => {
-                  const isLastAssistant = turn.role === "assistant" && idx === history.length - 1;
-                  const metaModel = isLastAssistant ? friendlyModelLabel(activeSession?.model_used) : "";
-                  const metaLatency = isLastAssistant && typeof lastStepLatencyMs === "number" && lastStepLatencyMs >= 0
-                    ? `${lastStepLatencyMs}ms`
+                {history.map((turn) => {
+                  const metaModel = turn.model ? friendlyModelLabel(turn.model) : "";
+                  const metaLatency = typeof turn.latencyMs === "number" && turn.latencyMs >= 0
+                    ? `${turn.latencyMs}ms`
                     : "";
-                  const isErr = isLastAssistant && activeSession?.status === "error";
+                  const isErr = turn.status === "error";
+                  const isAborted = turn.status === "aborted";
                   return turn.role === "user" ? (
                     <div key={turn.id} className="sd-turn sd-turn-user">
                       <span className="sd-user-pill">{turn.text}</span>
@@ -1229,7 +1251,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
                         <SkydiveFormattedText text={turn.text} />
                         <div className="sd-ai-meta">
                           <span className={`sd-meta-dot${isErr ? " err" : ""}`} />
-                          <span>{isErr ? "Needs attention" : webMode ? "Web" : "Done"}</span>
+                          <span>{isErr ? "Needs attention" : isAborted ? "Stopped" : webMode ? "Web" : "Done"}</span>
                           {metaModel && <span className="sd-meta-chip">{metaModel}</span>}
                           {metaLatency && <span className="sd-meta-chip">{metaLatency}</span>}
                           <button
@@ -1304,7 +1326,7 @@ export function SkydiveView(_props: SkydiveViewProps) {
         ref={dialog}
         className="sd-dialog"
         aria-labelledby="sd-title"
-        data-wide={panelName === "Desktop preview" || cameraRpsOpen}
+        data-wide={panelName === "Desktop preview" || panelName === "Mark LVIII" || cameraRpsOpen}
         onCancel={closePanel}
         onClick={(e) => {
           if (e.target === dialog.current) closePanel();
@@ -1320,6 +1342,24 @@ export function SkydiveView(_props: SkydiveViewProps) {
           {hosted ? cameraRpsOpen && <Suspense fallback={<p>Opening game…</p>}><WebGame /></Suspense>
             : <CameraRpsArena open={cameraRpsOpen} onClose={closePanel} />}
           {["Connect PC","Connected PC","Web link"].includes(panel) && <Connection />}
+          {!hosted && panel === "Mark LVIII" && (
+            <MarkPanel
+              canRun={canRun}
+              reactorState={
+                liveVoice.speaking
+                  ? "speaking"
+                  : busy || liveVoice.connecting
+                    ? "thinking"
+                    : liveVoice.connected
+                      ? "listening"
+                      : "idle"
+              }
+              run={(command) => {
+                closePanel();
+                run(command, "act");
+              }}
+            />
+          )}
           {panel === "Desktop preview" && (
             <>
               {preview}

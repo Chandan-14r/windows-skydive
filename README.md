@@ -77,6 +77,11 @@ flowchart LR
 - *"Zoom in"*, *"Set tab scale to 125%"*, *"Volume up"*, *"Mute"*
 - *"Set a reminder for 15 minutes to stretch"*
 
+**Mark LVIII add-on for Windows**
+- *"Show system status"* or *"List open windows"*
+- *"Snap Notepad left"*, *"Restore Notepad"* or *"Move Edge to the second monitor"*
+- *"Mute Discord"*, *"Unmute Discord"* or *"Set Spotify volume to 35%"*
+
 **Browser & YouTube**
 - *"Open my GitHub repositories"* (preserves your signed-in account & tabs)
 - *"Search Google for Python and click the third result"*
@@ -105,6 +110,23 @@ cd windows-skydive
 ```
 
 `start.ps1` creates `.env` from `.env.example`, prepares the Python virtual environment and frontend dependencies, picks free loopback ports, and starts both backend and UI.
+
+### Optional Mark LVIII integration
+
+The **Mark LVIII** sidebar panel shows CPU, RAM, system disk use, uptime, and GPU usage when available. Select a window name to focus it, use the icons to arrange it, or open **App audio** to adjust an app on the default playback device. The panel refreshes while open on the local desktop. Standard Skydive sessions handle commands and record results without taking an extra screenshot for Mark actions.
+
+For noncommercial use, install Python 3.12 and run this once from the project root.
+
+```powershell
+py -3.12 backend\install_mark_lviii.py
+```
+
+For an installed build with this feature, run `py -3.12 _internal\install_mark_lviii.py` from the application folder instead. Both use the same per-user installation. Setup downloads the selected files and Python dependencies. Commands run locally after setup and require no API key. Live voice still uses the voice provider you configured.
+
+- Named snap and restore commands choose the frontmost matching app. Use the panel to choose among multiple windows. Displays are numbered from left to right. Restore a minimized window before moving it between displays.
+- Audio controls apply to all matching sessions of the executable. A browser's volume affects all its tabs on that device. Setting a percentage unmutes the app. Play audio first if an app is missing.
+- The worker runs separately from Skydive. It uses the window, screen and system modules from [Mark LVIII by FatihMakes](https://github.com/FatihMakes/Mark-LVIII/tree/87ae1c6c50acbbee19020fe646b0f04512a70635). Skydive handles routing, target validation and per-app volume. The worker checks file hashes before importing the pinned modules. It never starts Mark's GUI, microphone, plugin loader or background agent.
+- The [upstream license](https://github.com/FatihMakes/Mark-LVIII/blob/87ae1c6c50acbbee19020fe646b0f04512a70635/LICENSE) is [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). The upstream files and license are installed separately in `%LOCALAPPDATA%\WindowsSkydive\MarkLVIII\87ae1c6c\source`. Skydive's MIT distribution includes the adapter and setup script. To disable the integration, close Skydive and rename the `87ae1c6c` folder. Rerun setup to repair an installation.
 
 ### Building the Windows Installer
 

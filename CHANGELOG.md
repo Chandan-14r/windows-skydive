@@ -2,6 +2,12 @@
 
 All notable changes to **Windows Skydive** are documented here.
 
+## Unreleased
+
+- Integrated optional [Mark LVIII](https://github.com/FatihMakes/Mark-LVIII) window placement and system monitoring with Skydive commands, voice and flight receipts. The local desktop panel also controls volume for individual applications.
+- Added a separate, version-pinned setup for the noncommercial add-on. Windows installers include the bridge and setup script. Upstream modules stay in the user's local add-on directory.
+- Fixed a missing named window falling back to the foreground window during minimize and maximize.
+
 ## [1.2.0] — Silent Global Overlay, Write-Anywhere & OpenAI-Compatible Stack
 
 ### Added

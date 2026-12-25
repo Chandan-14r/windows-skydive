@@ -378,3 +378,224 @@ export interface WriteAnywhereResponse {
   typed?: boolean;
   warning?: string;
 }
+
+export interface MarkDashboard {
+  ok: boolean;
+  summary: string;
+  meta: {
+    monitors: number;
+    stats: {
+      cpu_percent: number;
+      ram_percent: number;
+      ram_used_gb: number;
+      ram_total_gb: number;
+      disk_percent: number;
+      gpu_percent: number | null;
+      process_count: number;
+      uptime: string;
+    };
+    windows: { id: string; name: string; title: string; minimized: boolean }[];
+    audio: { name: string; level: number; muted: boolean }[] | null;
+  };
+}
+
+export interface MemoryPersona {
+  assistant_name: string;
+  user_call_name: string;
+  tone: "warm_concise" | "jarvis_formal" | "friendly_casual" | "direct_technical";
+  preferred_language: string;
+  verbosity: "brief" | "balanced" | "detailed";
+  custom_instructions: string;
+  proactive_greetings: boolean;
+}
+
+export interface MemoryEntry {
+  category: string;
+  key: string;
+  value: string;
+  tags: string[];
+  source: string;
+  updated: string;
+  score?: number;
+}
+
+export interface MemorySnapshot {
+  persona: MemoryPersona;
+  categories: string[];
+  counts: Record<string, number>;
+  total: number;
+  entries: MemoryEntry[];
+  storage_chars: number;
+  storage_max_chars: number;
+  prompt_preview: string;
+}
+
+export interface ResearchAgent {
+  name: string;
+  title: string;
+  description: string;
+  mode: string;
+  tools: string[];
+  minutes: number;
+  max_sources: number;
+}
+
+export interface ResearchTask {
+  id: string;
+  question: string;
+  agent: string;
+  status: "queued" | "running" | "done" | "failed" | "cancelled";
+  stage: string;
+  minutes: number;
+  created: number;
+  updated: number;
+  queries: string[];
+  sources: { url: string; title: string; status: string }[];
+  findings: { source_index: number; source_title: string; source_url: string; claim: string; quote: string; verification: string }[];
+  steering: string[];
+  verified_count: number;
+  coverage_note: string;
+  report: string;
+  error: string;
+  events: { at: number; stage: string; message: string }[];
+}
+
+export interface WakeConfig {
+  enabled: boolean;
+  phrases: string[];
+  threshold: number;
+  cooldown_seconds: number;
+  engine: "auto" | "transcript" | "openwakeword";
+  openwakeword_model: string;
+  play_chime: boolean;
+  auto_listen_after_wake: boolean;
+}
+
+export interface WakeEvent {
+  timestamp: string;
+  phrase: string;
+  score: number;
+  command: string;
+  source: string;
+}
+
+export interface WakeStatus {
+  config: WakeConfig;
+  openwakeword_installed: boolean;
+  openwakeword_ready: boolean;
+  active_engine: string;
+  events: WakeEvent[];
+}
+
+export interface ProactiveAlert {
+  id: string;
+  kind: string;
+  severity: "info" | "warning" | "critical";
+  title: string;
+  message: string;
+  acknowledged: boolean;
+  created_at: string;
+}
+
+export interface ProactiveMonitor {
+  slug: string;
+  topic: string;
+  added: string;
+  last_check: string;
+  last_headline: string;
+}
+
+export interface ProactiveConfig {
+  enabled: boolean;
+  hardware_alerts: boolean;
+  cpu_threshold: number;
+  ram_threshold: number;
+  disk_threshold: number;
+  battery_low_threshold: number;
+  alert_cooldown_minutes: number;
+  windows_toast: boolean;
+  checkin_enabled: boolean;
+  min_silence_minutes: number;
+  checkin_cooldown_minutes: number;
+}
+
+export interface SystemMetricsLocal {
+  cpu_percent: number | null;
+  ram_percent: number | null;
+  ram_used_gb: number | null;
+  ram_total_gb: number | null;
+  disk_percent: number | null;
+  battery_percent: number | null;
+  ac_plugged: boolean | null;
+  sampled_at: string;
+}
+
+export interface ProactiveSnapshot {
+  config: ProactiveConfig;
+  metrics: SystemMetricsLocal;
+  alerts: ProactiveAlert[];
+  unacknowledged: number;
+  monitors: ProactiveMonitor[];
+}
+
+export interface RoutineItem {
+  id: string;
+  name: string;
+  kind: "say" | "command" | "research" | "briefing";
+  text: string;
+  trigger: Record<string, unknown>;
+  schedule_label: string;
+  next_label: string;
+  quiet: boolean;
+  enabled: boolean;
+  system: boolean;
+  runs: number;
+  last_run: number;
+  last_result: string;
+}
+
+export interface RoutinesSnapshot {
+  quiet_hours: string;
+  routines: RoutineItem[];
+  log: { id: string; name: string; at: number; result: string }[];
+}
+
+export interface SafeFileItem {
+  name: string;
+  path: string;
+  is_dir?: boolean;
+  size: number;
+  size_label: string;
+  category: string;
+  modified?: string;
+}
+
+export interface OrganizePlan {
+  folder: string;
+  total: number;
+  by_category: Record<string, number>;
+  moves: { src: string; dst: string; category: string; name: string }[];
+}
+
+export interface DuplicateScanResult {
+  folder: string;
+  scanned: number;
+  groups: { hash: string; size: number; size_label: string; files: string[] }[];
+  reclaimable_bytes: number;
+  reclaimable_label: string;
+}
+
+export interface PluginItem {
+  name: string;
+  description: string;
+  version: string;
+  category: string;
+  parameters: Record<string, unknown>;
+  settings: { namespace: string; title: string; fields: { key: string; label: string; type: string; default?: unknown }[] } | null;
+  settings_values: Record<string, unknown>;
+  file: string;
+  source: "bundled" | "user";
+  valid: boolean;
+  error: string;
+  enabled: boolean;
+}

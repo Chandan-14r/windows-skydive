@@ -378,9 +378,11 @@ def test_launcher_overlay_window_creation_and_shutdown_gate(monkeypatch):
     def _run_and_test_closing(self, start_fn, **kwargs):
         orig_start(self, start_fn, **kwargs)
         ov = created_windows[1]
+        # Overlay starts explicitly hidden before user interaction
+        hidden_before = ov.hidden
         # Before main close: closing overlay cancels close (returns False), hides & restores focus
         closing_results["overlay_user_close"] = ov.events.closing.handlers[0]()
-        assert ov.hidden == 1
+        assert ov.hidden == hidden_before + 1
         # Trigger main window closing: sets shutting_down, allows overlay close (returns True)
         main_win = created_windows[0]
         closing_results["main_close"] = main_win.events.closing.handlers[0]()

@@ -289,3 +289,208 @@ def test_overlay_test_cursor_endpoint():
     ov_mock.show_status.assert_called_once()
     ov_mock.show_answer.assert_called_once()
     ov_mock.move_cursor.assert_called_once()
+
+
+def test_systemic_clicking_instagram_articles_handoff_file_manager_and_thought_strip():
+    from app.services import skydive_live_voice, skydive_smart_intent
+
+    # 1. Filler stripping + singular/plural + href matching (Instagram Reels / Messages)
+    ig_items = [
+        {"name": "", "control_type": "hyperlink", "source": "foreground", "enabled": True,
+         "norm_x": 60, "norm_y": 420, "href": "https://www.instagram.com/reels/"},
+        {"name": "Direct messaging", "control_type": "hyperlink", "source": "foreground", "enabled": True,
+         "norm_x": 60, "norm_y": 500, "href": "https://www.instagram.com/direct/inbox/"},
+        {"name": "Reels", "control_type": "hyperlink", "source": "foreground", "enabled": True,
+         "norm_x": 62, "norm_y": 422, "href": "https://www.instagram.com/reels/"},
+        {"name": "Marvel Reveals Avengers: Secret Wars Cast", "control_type": "hyperlink", "source": "foreground", "enabled": True,
+         "norm_x": 460, "norm_y": 640, "href": "https://example.com/news"},
+        {"name": "Unfollow", "control_type": "button", "source": "foreground", "enabled": True,
+         "norm_x": 700, "norm_y": 220},
+    ]
+    hit_reel = skydive_grounding.choose_screen_target(ig_items, "reel section")
+    assert hit_reel is not None and hit_reel["norm_y"] in (420, 422)
+    hit_msg = skydive_grounding.choose_screen_target(ig_items, "Messages")
+    assert hit_msg is not None and hit_msg["norm_y"] == 500
+    hit_news = skydive_grounding.choose_screen_target(ig_items, "Avengers Secret War cast")
+    assert hit_news is not None and "Avengers" in hit_news["name"]
+    # Safety: "Follow" must NEVER match "Unfollow"
+    assert skydive_grounding.choose_screen_target(ig_items, "Follow") is None
+
+    # 2. screen_click hands off (returns None) to AI Vision planner when literal UIA/OCR misses & provider configured
+    edge_fg = {"hwnd": 401, "process_name": "msedge.exe", "title": "News - Microsoft Edge"}
+    rt = skydive_engine.ActiveSessionRuntime("ai-handoff", None)
+    with patch.object(skydive_engine.skydive_win32, "get_foreground_window_info", return_value=edge_fg), \
+         patch.object(skydive_engine.skydive_grounding, "find_screen_target_sync", return_value=None), \
+         patch.object(skydive_engine, "capture_desktop_frame", return_value=Mock(png_bytes=b"png", sha256="abc")), \
+         patch.object(skydive_engine, "_is_openai_compat_configured", return_value=True):
+        handoff = asyncio.run(skydive_engine._try_fast_path_v2(
+            "ai-handoff", rt, goal="Click on any news article.", mode="act",
+            screen_w=1920, screen_h=1080, verify_against_vault=False,
+            require_safety_confirmations=True, show_overlay=False,
+        ))
+    assert handoff is None
+
+    # 3. File Manager / My Files / This PC route deterministically to file_explorer (explorer.exe)
+    for phrase in ("Open File Manager.", "File Manager", "Open my files", "Open this PC"):
+        sk = skydive_os_skills._parse_rules_os_skill(phrase)
+        assert sk is not None and sk["skill"] == "file_explorer", f"Failed for {phrase!r}: {sk}"
+    assert skydive_smart_intent.match_smart_local_intent("Open File Manager")["skill"] == "file_explorer"
+    with patch.object(skydive_os_skills.subprocess, "Popen") as popen:
+        res = skydive_os_skills.execute_os_skill_sync({"skill": "file_explorer", "args": {}})
+        assert res["ok"] is True
+        popen.assert_called_once_with(["explorer.exe"])
+
+    # 4. Leaked Gemini Live σthought markers are stripped before reaching chat
+    leaked = 'I\'ll try clicking the Reels icon on the sideσthought\nGoal: "Click on the Reels icon" Mode: "act"'
+    assert skydive_live_voice._clean_live_transcript(leaked) == "I'll try clicking the Reels icon on the side"
+
+
+def test_chatgpt_search_followup_destination_and_voice_preservation():
+    from app.services import skydive_live_voice
+
+    direct_cgpt = skydive_browser.parse_browser("Search for Virat Kohli in ChatGPT")
+    assert direct_cgpt is not None and direct_cgpt["url"] == "https://chatgpt.com/?q=Virat+Kohli"
+
+    direct_pplx = skydive_browser.parse_browser("Search for Virat Kohli on Perplexity")
+    assert direct_pplx is not None and direct_pplx["url"] == "https://www.perplexity.ai/search?q=Virat+Kohli"
+
+    assert skydive_live_voice._voice_action_goal("Switch to ChatGPT", "in ChatGPT") == "in ChatGPT"
+
+    skydive_engine._record_recent_query(
+        search_term="Virat Kohli",
+        url="https://www.google.com/search?q=Virat+Kohli",
+        browser_launch="",
+    )
+    try:
+        parsed_cgpt = skydive_engine._parse_fast_path_intent("in ChatGPT")
+        assert parsed_cgpt is not None and parsed_cgpt["kind"] == "browser_search"
+        assert parsed_cgpt["url"] == "https://chatgpt.com/?q=Virat+Kohli"
+
+        parsed_yt = skydive_engine._parse_fast_path_intent("on YouTube")
+        assert parsed_yt is not None and parsed_yt["kind"] == "browser_search"
+        assert parsed_yt["url"] == "https://www.youtube.com/results?search_query=Virat+Kohli"
+    finally:
+        with skydive_engine._recent_query_lock:
+            skydive_engine._recent_query_ctx = None
+
+
+def test_overlay_cursor_suppresses_duplicate_pill_when_target_label_matches():
+    hud = skydive_overlay.SkydiveOverlayHUD.__new__(skydive_overlay.SkydiveOverlayHUD)
+    hud.width = 1920
+    hud.height = 1080
+    hud.origin_x = 0
+    hud.origin_y = 0
+    hud._cursor_visible = True
+    hud._cursor_sx = 493.0
+    hud._cursor_sy = 120.0
+    hud._cursor_tx = 493.0
+    hud._cursor_ty = 120.0
+    hud._cursor_move_start = 0.0
+    hud._cursor_color = "#10b981"
+    hud._cursor_label = "Switch to the ChatGPT tab"
+    hud._current_target = {"label": "Switch to the ChatGPT tab to work within ChatGPT"}
+    hud._create_rounded_rect = MagicMock(return_value=1)
+    hud.canvas = MagicMock()
+    hud.canvas.bbox.return_value = (100, 100, 260, 120)
+    hud._draw_ai_cursor(1.0)
+    hud.canvas.create_text.assert_not_called()
+
+
+def test_stable_local_socket_uses_preferred_port():
+    import launcher
+
+    sock, port = launcher._claim_stable_local_socket()
+    try:
+        assert port in launcher.PREFERRED_PORTS
+    finally:
+        sock.close()
+
+
+def test_window_changed_during_planning_retries_cleanly():
+    from types import SimpleNamespace
+
+    rt = skydive_engine.ActiveSessionRuntime("retry-win-change", None, mode="act")
+    fake_frame = Mock(png_bytes=b"fake-png", sha256="sha-fake")
+
+    fc_part = SimpleNamespace(
+        function_call=SimpleNamespace(name="click", args={"x": 200, "y": 200, "intent": "Open menu"}),
+        text=None,
+        thought=False,
+    )
+    done_part = SimpleNamespace(
+        function_call=None,
+        text="Done after re-observing.",
+        thought=False,
+    )
+    resp1 = SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[fc_part]))])
+    resp2 = SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[done_part]))])
+
+    db_sess = MagicMock(status="running", final_summary="", error_message="", model_used="", ended_at=None)
+    fake_db = MagicMock()
+    fake_db.get.return_value = db_sess
+    fake_db.__enter__.return_value = fake_db
+    fake_db.__exit__.return_value = False
+
+    with patch.object(skydive_engine, "ensure_global_escape_listener"), \
+         patch.object(skydive_engine, "get_primary_screen_size", return_value=(1920, 1080)), \
+         patch.object(skydive_engine, "_try_fast_path_v2", return_value=None), \
+         patch.object(skydive_engine, "capture_desktop_frame", return_value=fake_frame), \
+         patch.object(skydive_engine, "build_desktop_context_prompt", return_value={"prompt_block": ""}), \
+         patch.object(skydive_engine, "_await_model_step_or_abort", side_effect=[(resp1, "groq/test"), (resp2, "groq/test")]) as plan_mock, \
+         patch.object(skydive_engine, "_execute_windows_action_sync", return_value=({"blocked": True, "reason": "The active window changed during planning."}, None, None)), \
+         patch.object(skydive_engine, "SessionLocal", return_value=fake_db), \
+         patch.object(skydive_engine, "_run_with_db_retry", side_effect=lambda fn: fn(fake_db)), \
+         patch.object(skydive_engine, "build_skydive_merkle_receipt", return_value={}), \
+         patch.object(skydive_engine, "serialize_skydive_session", side_effect=lambda s, include_steps=False: {"status": s.status, "final_summary": s.final_summary}), \
+         patch.object(skydive_engine.skydive_win32, "get_foreground_window_info", return_value={"hwnd": 99, "title": "Edge", "process_name": "msedge.exe"}), \
+         patch.object(skydive_engine.skydive_win32, "release_all_held_inputs"), \
+         patch.object(skydive_engine, "overlay_controller", MagicMock()):
+        asyncio.run(skydive_engine.run_skydive_session_loop(
+            "retry-win-change", rt,
+            goal="Open menu in Edge", mode="act", max_steps=4,
+            speed_tier="fast", verify_against_vault=False,
+            require_safety_confirmations=False, notify_whatsapp=False,
+            show_overlay=False, auto_minimize_browser=False,
+        ))
+
+    assert plan_mock.call_count == 2
+    assert db_sess.status == "completed"
+    assert db_sess.final_summary == "Done after re-observing."
+
+
+def test_fast_path_completion_writes_result_to_screen_answer_card():
+    from types import SimpleNamespace
+
+    rt = skydive_engine.ActiveSessionRuntime("hud-result-1", None, mode="act")
+    ov_mock = MagicMock()
+    db_sess = MagicMock(status="running", final_summary="", error_message="", model_used="", ended_at=None)
+    fake_db = MagicMock()
+    fake_db.get.return_value = db_sess
+    fake_db.__enter__.return_value = fake_db
+    fake_db.__exit__.return_value = False
+
+    with patch.object(skydive_engine, "ensure_global_escape_listener"), \
+         patch.object(skydive_engine, "get_primary_screen_size", return_value=(1920, 1080)), \
+         patch.object(skydive_engine, "_try_fast_path_v2", return_value={
+             "used_model": "win32-browser-fast",
+             "step_count": 1,
+             "ok": True,
+             "final_summary": "Requested a new tab for https://chatgpt.com/?q=Virat+Kohli.",
+         }), \
+         patch.object(skydive_engine, "SessionLocal", return_value=fake_db), \
+         patch.object(skydive_engine, "_run_with_db_retry", side_effect=lambda fn: fn(fake_db)), \
+         patch.object(skydive_engine, "build_skydive_merkle_receipt", return_value={}), \
+         patch.object(skydive_engine, "serialize_skydive_session", side_effect=lambda s, include_steps=False: {"status": s.status, "final_summary": s.final_summary}), \
+         patch.object(skydive_engine.skydive_win32, "release_all_held_inputs"), \
+         patch.object(skydive_engine, "overlay_controller", ov_mock):
+        asyncio.run(skydive_engine.run_skydive_session_loop(
+            "hud-result-1", rt,
+            goal="in ChatGPT", mode="act", max_steps=4,
+            speed_tier="fast", verify_against_vault=False,
+            require_safety_confirmations=False, notify_whatsapp=False,
+            show_overlay=True, auto_minimize_browser=False,
+        ))
+
+    ov_mock.show_status.assert_called()
+    ov_mock.show_answer.assert_called_once()
+    assert "chatgpt.com/?q=Virat+Kohli" in ov_mock.show_answer.call_args.args[1]

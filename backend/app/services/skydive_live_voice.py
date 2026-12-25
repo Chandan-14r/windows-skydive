@@ -15,6 +15,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from app.config import settings
 from app.db.database import SessionLocal
+from app.services import skydive_mark, skydive_memory, skydive_suite
 from app.services.skydive_engine import (
     _FAST_WA_CONFIRM_RE,
     _parse_fast_path_intent,
@@ -45,6 +46,9 @@ _SYSTEM_PROMPT = (
     "pause/resume video ('Pause the video', 'Pause it'), close the active video tab ('Close the video'), "
     "delete ONLY selected text ('Delete the selected text' — NEVER select all!), set real reminders/timers ('Set a reminder for 43 minutes'), "
     "minimize/maximize/restore/snap/resize/close named apps or windows (e.g. 'close Gallery', 'close Photos'), "
+    "For system usage, open apps, moving windows between monitors or per-app volume, use the desktop tool. "
+    "Keep the exact app and value, e.g. 'Show system status', 'List open windows', 'Snap Notepad left', "
+    "'Move Edge to monitor 2', 'Mute Discord', 'Set Spotify volume to 35%'. Report unavailable features honestly. "
     "close tab, new tab, reopen tab, switch tab, zoom/scale, smooth scroll, "
     "take screenshot (plus 'screenshot and open' or 'screenshot and paste into AntiGravity'), write/ask text in the current window, "
     "open WhatsApp Beta / search a contact / open chat / click 'Voice message' mic / click search 'X' button / send messages, "
@@ -55,6 +59,7 @@ _SYSTEM_PROMPT = (
     "Pass search and result clicks together, e.g. 'Search for Python and click the first result'. Preserve ordinal or named link commands. "
     "Treat 'the second one' after a search as 'open the second result'. For next or previous page, pass the exact page command. "
     "Keep browser, website, repository owner and spoken search terms intact. "
+    "FOLLOW-UP RULE: If the user says a short destination follow-up like 'in ChatGPT', 'on YouTube', 'in Perplexity', or 'in Edge' right after a search, pass it verbatim to `trigger_skydive_desktop` immediately! "
     "SCREEN-FIRST FIDELITY RULE: When the user asks to click/select/follow an element visible on screen (e.g. a YouTube video title, 'Scroll to choose', 'Follow', or 'X' button), pass 'Click <exact visible label> on the current window' — NEVER rewrite it into a browser search or open an external app instead! "
     "REMINDER & DELETE RULE: Skydive CAN set real timed reminders directly via `trigger_skydive_desktop(goal='Set a reminder for <N> minutes: <text>', mode='act')`! When asked to delete selected/highlighted text, pass 'Delete the selected text' (NEVER select all!). "
     "For scroll, screen click, WhatsApp search, call and YouTube comment commands, dispatch once immediately. "
@@ -63,7 +68,7 @@ _SYSTEM_PROMPT = (
     "Use 'Call <full name>', 'Video call <full name>', or 'Add a YouTube comment saying <exact text>'. "
     "When a pending action appears, describe the action and ask for a separate confirmation. Never simulate it "
     "by clicking Send, Comment or Call or pressing Enter. A tool launch is NOT a successful result. "
-    "CRITICAL HONESTY RULE: NEVER say 'I paused it', 'I opened it', 'Clicking it now', 'I see the bookmark and clicked it', or 'Sent' unless `trigger_skydive_desktop` returns `completed: true` AND `final_summary` confirms the action! If `completed` is false or `status` is 'running' or 'error', report that exact status honestly in one short sentence. "
+    "CRITICAL HONESTY RULE: NEVER say 'I paused it', 'I opened it', 'Clicking it now', 'I am still working on...', 'It is currently searching... on your desktop', 'I see the bookmark and clicked it', or 'Sent' unless `trigger_skydive_desktop` actually returned that exact status! If `completed` is true, give one concise confirmation (no stale filler like 'Let me open it for you'). If `completed` is false or `status` is 'error', state the failure plainly in one short sentence. "
     "WHATSAPP DIRECT SEND RULE: On the local desktop app, `trigger_skydive_desktop` verifies the exact recipient (smart-matching e.g. 'my mom' -> 'Mom' and 'ccns group' -> 'CCNS') and sends WhatsApp messages immediately without asking for confirmation (unless the user explicitly turned confirmation back on in Settings). "
     "If the user says 'type hi in WhatsApp chat' or 'write hello in WhatsApp', call `trigger_skydive_desktop` immediately with that exact phrasing. "
     "If they say 'confirm' when a pending action DOES exist, call `trigger_skydive_desktop(goal='confirm', mode='act')`. If they say 'click Cancel on ... popup', call `trigger_skydive_desktop` immediately with that exact instruction. "
@@ -108,13 +113,32 @@ _NON_COMMAND_REMARKS = frozenset(
 )
 
 
+_THOUGHT_LEAK_RE = re.compile(
+    r"(?:σthought|\u03c3thought|\bthought\s*[:\n]|<thought>[\s\S]*?</thought>|Goal:\s*\"[^\"]*\"\s*Mode:\s*\"[^\"]*\")[\s\S]*$",
+    re.IGNORECASE,
+)
+
+
+def _clean_live_transcript(text: str) -> str:
+    """Strip leaked Gemini Live internal thinking markers (e.g. 'σthought ... Goal: ... Mode: ...')."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"<thought>[\s\S]*?</thought>", "", str(text), flags=re.I)
+    cleaned = _THOUGHT_LEAK_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
 def _is_non_command_remark(goal: str) -> bool:
     norm = re.sub(r"[.!?,;:\"'`]+", "", " ".join(goal.split())).strip().lower()
     return norm in _NON_COMMAND_REMARKS
 
 
 def _voice_action_goal(proposal: str, words: str) -> str:
-    """Keep sensitive arguments and visible targets bound to the current utterance."""
+    """Keep sensitive arguments, visible targets, and short destination follow-ups bound to the current utterance."""
+    if skydive_mark.parse(words or "") or skydive_suite.parse_command(words or ""):
+        return words.strip()
+    if re.match(r"^(?:in|on|using|via|with)\s+", (words or "").strip(), re.I):
+        return words.strip()
     if re.search(r"\b(?:scroll|whats[ '’]?app|call|message|msg|send|comment|click|tap|play|type|visit|search|open|confirm)\b",
                  f"{proposal} {words}", re.I):
         return words.strip()
@@ -200,10 +224,21 @@ def _live_tools_schema():
     ]
 
 
+def _build_live_system_prompt() -> str:
+    mem_ctx = ""
+    try:
+        mem_ctx = skydive_memory.format_memory_for_prompt()
+    except Exception:
+        mem_ctx = ""
+    if not mem_ctx:
+        return _SYSTEM_PROMPT
+    return f"{_SYSTEM_PROMPT}\n\n{mem_ctx}"
+
+
 def _build_live_connect_candidates(types: Any, voice_name: str = "Puck") -> list[tuple[str, Any, str]]:
     """Ordered LiveConnectConfig profiles so SpeechConfig/voice-tier rejections fail over cleanly."""
     chosen_voice = voice_name if voice_name in _ALLOWED_LIVE_VOICES else "Puck"
-    sys_content = types.Content(parts=[types.Part(text=_SYSTEM_PROMPT)])
+    sys_content = types.Content(parts=[types.Part(text=_build_live_system_prompt())])
     tools = _live_tools_schema()
 
     cfg_full = types.LiveConnectConfig(
@@ -345,6 +380,8 @@ async def _execute_voice_desktop_trigger(
             try:
                 if fast_preview and fast_preview["kind"] in ("whatsapp_send", "youtube_comment", "whatsapp_call"):
                     timeout = 6.0
+                elif fast_preview and fast_preview.get("os_skill", {}).get("skill") == "mark_lviii":
+                    timeout = 9.0
                 elif fast_preview is not None:
                     timeout = 2.4
                 else:
@@ -562,6 +599,8 @@ async def handle_skydive_live_websocket(websocket: WebSocket) -> None:
                 saw_output_transcription = False
                 seen_tool_call_ids: set[str] = set()
                 direct_result = None
+                live_reply_buf = ""
+                live_reply_overlay_at = 0.0
                 try:
                     while not stop_signal.is_set():
                         async for resp in live_session.receive():
@@ -575,6 +614,8 @@ async def handle_skydive_live_websocket(websocket: WebSocket) -> None:
                             if sc:
                                 if getattr(sc, "interrupted", False):
                                     saw_output_transcription = False
+                                    live_reply_buf = ""
+                                    live_reply_overlay_at = 0.0
                                     await _ws_send({"type": "interrupted"})
                                 if getattr(sc, "input_transcription", None) and sc.input_transcription.text:
                                     direct_result = None
@@ -608,9 +649,28 @@ async def handle_skydive_live_websocket(websocket: WebSocket) -> None:
                                     )
                                 if getattr(sc, "output_transcription", None) and sc.output_transcription.text:
                                     saw_output_transcription = True
-                                    await _ws_send(
-                                        {"type": "model_transcript", "text": sc.output_transcription.text}
-                                    )
+                                    clean_out = _clean_live_transcript(sc.output_transcription.text)
+                                    if clean_out:
+                                        await _ws_send(
+                                            {"type": "model_transcript", "text": clean_out}
+                                        )
+                                        live_reply_buf = (
+                                            f"{live_reply_buf} {clean_out}".strip()
+                                            if (live_reply_buf and not live_reply_buf.endswith((" ", "\n")) and clean_out[0:1].isupper())
+                                            else (live_reply_buf + clean_out)
+                                        )[-560:]
+                                        now_ov = time.monotonic()
+                                        if now_ov - live_reply_overlay_at >= 0.22:
+                                            live_reply_overlay_at = now_ov
+                                            try:
+                                                overlay_controller.show_answer(
+                                                    "Live Voice",
+                                                    live_reply_buf.strip(),
+                                                    color="#38bdf8",
+                                                    ttl_ms=7000,
+                                                )
+                                            except Exception:
+                                                pass
                                 if getattr(sc, "model_turn", None) and sc.model_turn.parts:
                                     for part in sc.model_turn.parts:
                                         if getattr(part, "inline_data", None) and part.inline_data.data:
@@ -621,10 +681,25 @@ async def handle_skydive_live_websocket(websocket: WebSocket) -> None:
                                             and getattr(part, "text", None)
                                             and not getattr(part, "thought", False)
                                         ):
-                                            await _ws_send({"type": "model_transcript", "text": str(part.text)})
+                                            clean_pt = _clean_live_transcript(str(part.text))
+                                            if clean_pt:
+                                                await _ws_send({"type": "model_transcript", "text": clean_pt})
+                                                live_reply_buf = (live_reply_buf + clean_pt)[-560:]
                                 if getattr(sc, "turn_complete", False):
                                     user_turn_complete = True
                                     saw_output_transcription = False
+                                    if live_reply_buf.strip():
+                                        try:
+                                            overlay_controller.show_answer(
+                                                "Live Voice",
+                                                live_reply_buf.strip(),
+                                                color="#38bdf8",
+                                                ttl_ms=8000,
+                                            )
+                                        except Exception:
+                                            pass
+                                    live_reply_buf = ""
+                                    live_reply_overlay_at = 0.0
                                     await _ws_send({"type": "turn_complete"})
 
                             tc = getattr(resp, "tool_call", None)

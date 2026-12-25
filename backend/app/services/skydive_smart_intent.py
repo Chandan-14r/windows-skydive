@@ -180,6 +180,10 @@ _FUZZY_SINGLE_SKILLS: dict[str, tuple[str, dict[str, Any]]] = {
     "resume music": ("play_pause", {}),
     "play music": ("play_pause", {}),
     "open file explorer": ("file_explorer", {}),
+    "open file manager": ("file_explorer", {}),
+    "file manager": ("file_explorer", {}),
+    "open my files": ("file_explorer", {}),
+    "open this pc": ("file_explorer", {}),
     "open task manager": ("task_manager", {}),
     "refresh page": ("refresh", {}),
     "reload page": ("refresh", {}),
@@ -244,7 +248,7 @@ def match_smart_local_intent(raw_goal: str) -> dict[str, Any] | None:
             return {"skill": "open_uri", "args": {"uri": uri, "label": label}, "routed_by": "local-smart-intent"}
 
     # 5. Typo-tolerant fuzzy match for single common desktop commands (strict threshold >= 84%)
-    if 4 <= len(low) <= 24 and not re.search(r"\b(?:whatsapp|youtube|github|http|www\.|@|email|gmail|send|call|click|type|write|open\s+(?!file\s+explorer|task\s+manager))\b", low):
+    if 4 <= len(low) <= 24 and not re.search(r"\b(?:whatsapp|youtube|github|http|www\.|@|email|gmail|send|call|click|type|write|open\s+(?!file\s+(?:explorer|manager)|my\s+files|this\s+pc|task\s+manager))\b", low):
         hit = best_fuzzy_match(low, list(_FUZZY_SINGLE_SKILLS.keys()), threshold=84.0)
         if hit:
             skill_name, skill_args = _FUZZY_SINGLE_SKILLS[hit[0]]

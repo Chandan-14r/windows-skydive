@@ -15,6 +15,15 @@ try {
             --hidden-import app.services.skydive_social_poster `
             --hidden-import app.services.skydive_alarms `
             --hidden-import app.services.skydive_smart_intent `
+            --hidden-import app.services.skydive_memory `
+            --hidden-import app.services.skydive_research `
+            --hidden-import app.services.skydive_wake `
+            --hidden-import app.services.skydive_proactive `
+            --hidden-import app.services.skydive_routines `
+            --hidden-import app.services.skydive_files `
+            --hidden-import app.services.skydive_plugins `
+            --hidden-import app.services.skydive_suite `
+            --add-data "app/services/mark_lviii_worker.py;app/services" --add-data "install_mark_lviii.py;." `
             --collect-data rapidocr_onnxruntime `
             --collect-binaries onnxruntime --collect-submodules rapidfuzz `
             --collect-submodules comtypes --exclude-module comtypes.test `

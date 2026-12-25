@@ -20,9 +20,9 @@ from typing import Any
 CHROMA_KEY = "#010203"
 DEFAULT_TARGET_TTL_MS = 6500
 DEFAULT_STATUS_TTL_MS = 8500
-DEFAULT_CURSOR_TTL_MS = 3800
-CURSOR_GLIDE_DURATION_S = 0.22
-RIPPLE_DURATION_S = 0.46
+DEFAULT_CURSOR_TTL_MS = 4500
+CURSOR_GLIDE_DURATION_S = 0.32
+RIPPLE_DURATION_S = 0.52
 
 
 def _ease_out_cubic(t: float) -> float:
@@ -216,6 +216,9 @@ class SkydiveOverlayHUD:
         self._status_visible = False
         self._status_expires_at: float | None = None
         self._status_detail = ""
+        self._status_halo_id: int | None = None
+        self._status_dot_center: tuple[float, float] | None = None
+        self._last_topmost_raise = 0.0
         self._answer_title = ""
         self._answer_body = ""
         self._answer_tone = "#38bdf8"
@@ -244,11 +247,46 @@ class SkydiveOverlayHUD:
 
         self.root.after(40, self._tick)
 
+    def _refresh_bounds(self) -> None:
+        _enable_dpi_awareness()
+        vx, vy, vw, vh = get_virtual_screen_bounds()
+        if vw > 0 and vh > 0 and (vx, vy, vw, vh) != (self.origin_x, self.origin_y, self.width, self.height):
+            self.origin_x, self.origin_y, self.width, self.height = vx, vy, vw, vh
+            self.root.geometry(f"{self.width}x{self.height}{self.origin_x:+d}{self.origin_y:+d}")
+            self.canvas.config(width=self.width, height=self.height)
+        try:
+            self.primary_w = int(ctypes.windll.user32.GetSystemMetrics(0)) or self.width
+        except Exception:
+            self.primary_w = self.width
+
+    def _raise_topmost(self, *, force: bool = False) -> None:
+        """Keep the click-through HUD above newly focused apps (Edge/ChatGPT/Explorer)."""
+        now = time.monotonic()
+        if not force and (now - getattr(self, "_last_topmost_raise", 0.0)) < 0.35:
+            return
+        self._last_topmost_raise = now
+        try:
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            if not hwnd:
+                hwnd = self.root.winfo_id()
+            HWND_TOPMOST = -1
+            SWP_NOSIZE = 0x0001
+            SWP_NOMOVE = 0x0002
+            SWP_NOACTIVATE = 0x0010
+            ctypes.windll.user32.SetWindowPos(
+                hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        except Exception:
+            pass
+
     def _set_visible(self, visible: bool) -> None:
         if visible and not self._is_mapped:
+            self._refresh_bounds()
             self.root.deiconify()
             self.root.update_idletasks()
             _make_window_click_through(self.root, self.width, self.height, self.origin_x, self.origin_y)
+            self._last_topmost_raise = time.monotonic()
             self._is_mapped = True
         elif not visible and self._is_mapped:
             self.canvas.delete("status_pill")
@@ -256,6 +294,8 @@ class SkydiveOverlayHUD:
             self.canvas.delete("target_hud")
             self.canvas.delete("ai_cursor")
             self.canvas.delete("ai_ripple")
+            self._status_halo_id = None
+            self._status_dot_center = None
             self.root.withdraw()
             self._is_mapped = False
 
@@ -366,13 +406,14 @@ class SkydiveOverlayHUD:
             fill="#1e293b", width=1, tags="status_pill",
         )
 
-        # Animated live status dot (subtle pulse halo)
+        # Animated live status dot (subtle pulse halo updated in-place without rebuilding pill)
         dot_cx = x0 + pad_x + dot_r
         halo_r = dot_r + 1.5 + (self._pulse_phase % 6) * 0.55
-        self.canvas.create_oval(
+        self._status_halo_id = self.canvas.create_oval(
             dot_cx - halo_r, cy - halo_r, dot_cx + halo_r, cy + halo_r,
             outline=self._status_tone, width=1, tags="status_pill",
         )
+        self._status_dot_center = (dot_cx, cy)
         self.canvas.create_oval(
             dot_cx - dot_r, cy - dot_r, dot_cx + dot_r, cy + dot_r,
             fill=self._status_tone, outline="", tags="status_pill",
@@ -391,7 +432,7 @@ class SkydiveOverlayHUD:
         if not self._answer_visible or not self._answer_body:
             return
         cx = max(280, min(self.width - 280, -self.origin_x + self.primary_w // 2))
-        top_y = max(58, min(self.height - 200, -self.origin_y + 58))
+        top_y = max(62, min(self.height - 200, -self.origin_y + 62))
         max_text_w = min(500, max(280, self.primary_w - 80))
 
         title_txt = (self._answer_title or "").strip()[:90]
@@ -538,23 +579,31 @@ class SkydiveOverlayHUD:
         color: str = "#10b981",
         ttl_ms: int | None = None,
         now: float | None = None,
-    ) -> None:
+        snap_if_hidden: bool = False,
+    ) -> float:
+        """Glide cursor to physical (x, y). Returns remaining glide delay in seconds."""
         ts = time.monotonic() if now is None else now
         cx, cy = screen_to_canvas(x, y, self.origin_x, self.origin_y, self.width, self.height, pad=4)
-        if not self._cursor_visible:
-            # Start glide subtly offset near target so cursor doesn't fly across entire monitor from corner
-            self._cursor_x = max(12.0, min(float(self.width - 12), cx - 42.0))
-            self._cursor_y = max(12.0, min(float(self.height - 12), cy + 28.0))
+        was_visible = self._cursor_visible
+        if not was_visible:
+            if snap_if_hidden:
+                self._cursor_x, self._cursor_y = cx, cy
+            else:
+                # Start glide subtly offset near target so cursor doesn't fly across entire monitor
+                self._cursor_x = max(12.0, min(float(self.width - 12), cx - 36.0))
+                self._cursor_y = max(12.0, min(float(self.height - 12), cy + 24.0))
+        dist = ((cx - self._cursor_x) ** 2 + (cy - self._cursor_y) ** 2) ** 0.5
         self._cursor_sx = self._cursor_x
         self._cursor_sy = self._cursor_y
         self._cursor_tx = cx
         self._cursor_ty = cy
-        self._cursor_move_start = ts
+        self._cursor_move_start = ts - CURSOR_GLIDE_DURATION_S if (snap_if_hidden and not was_visible) or dist <= 4.0 else ts
         self._cursor_label = (label or "").strip()[:56]
         self._cursor_color = color or "#10b981"
         self._cursor_visible = True
         eff_ttl = int(ttl_ms) if ttl_ms is not None else DEFAULT_CURSOR_TTL_MS
         self._cursor_expires_at = (ts + eff_ttl / 1000.0) if eff_ttl > 0 else None
+        return 0.0 if (snap_if_hidden and not was_visible) or dist <= 12.0 else CURSOR_GLIDE_DURATION_S
 
     def _draw_ripples(self, now: float) -> None:
         self.canvas.delete("ai_ripple")
@@ -633,32 +682,48 @@ class SkydiveOverlayHUD:
         # Crisp bright tip dot so exact click coordinate is unmistakable
         self.canvas.create_oval(x - 3, y - 3, x + 3, y + 3, fill="#ffffff", outline=color, width=1, tags="ai_cursor")
 
-        tag_text = f"Skydive · {self._cursor_label}" if self._cursor_label else "Skydive AI"
-        lx = x + 20 if x < self.width - 220 else x - 110
-        ly = y + 22 if y < self.height - 60 else y - 16
-        tid = self.canvas.create_text(
-            lx,
-            ly,
-            text=tag_text,
-            fill="#f8fafc",
-            font=("Segoe UI", 9, "bold"),
-            anchor="w",
-            tags="ai_cursor",
+        # Avoid stacking a duplicate cursor pill on top of an active target reticle showing the same intent
+        target_label = str((self._current_target or {}).get("label") or "").strip().lower()
+        cursor_raw = (self._cursor_label or "").strip()
+        cursor_low = cursor_raw.lower()
+        skip_cursor_pill = bool(
+            self._current_target
+            and target_label
+            and (
+                not cursor_low
+                or target_label == cursor_low
+                or target_label.startswith(cursor_low)
+                or cursor_low.startswith(target_label)
+            )
         )
-        bb = self.canvas.bbox(tid)
-        if bb:
-            bg = self._create_rounded_rect(
-                bb[0] - 10,
-                bb[1] - 4,
-                bb[2] + 10,
-                bb[3] + 4,
-                10.0,
-                fill="#0b1220",
-                outline=color,
-                width=1,
+        if not skip_cursor_pill:
+            tag_text = f"Skydive · {cursor_raw}" if cursor_raw else "Skydive AI"
+            flip_left = x > self.width - 240
+            lx = x - 12 if flip_left else x + 22
+            ly = y + 22 if y < self.height - 60 else y - 16
+            tid = self.canvas.create_text(
+                lx,
+                ly,
+                text=tag_text,
+                fill="#f8fafc",
+                font=("Segoe UI", 9, "bold"),
+                anchor="e" if flip_left else "w",
                 tags="ai_cursor",
             )
-            self.canvas.tag_lower(bg, tid)
+            bb = self.canvas.bbox(tid)
+            if bb:
+                bg = self._create_rounded_rect(
+                    bb[0] - 10,
+                    bb[1] - 4,
+                    bb[2] + 10,
+                    bb[3] + 4,
+                    10.0,
+                    fill="#0b1220",
+                    outline=color,
+                    width=1,
+                    tags="ai_cursor",
+                )
+                self.canvas.tag_lower(bg, tid)
 
     def _tick(self) -> None:
         now = time.monotonic()
@@ -730,17 +795,21 @@ class SkydiveOverlayHUD:
                     cx, cy = int(round(cx_f)), int(round(cy_f))
                     btn = str(msg.get("button") or "left").lower()
                     col = "#f59e0b" if btn == "right" else str(msg.get("color") or "#10b981")
-                    self._glide_cursor_to(
+                    # On cold clicks glide smoothly from a short local offset so user sees the Ghost Cursor move;
+                    # on active glide fire the ripple right when the tip arrives!
+                    glide_delay = self._glide_cursor_to(
                         raw_x,
                         raw_y,
                         label=str(msg.get("label") or f"{btn.title()} click"),
                         color=col,
                         ttl_ms=msg.get("ttl_ms"),
                         now=now,
+                        snap_if_hidden=bool(msg.get("snap", False)),
                     )
-                    self._ripples.append({"x": cx, "y": cy, "start": now, "color": col})
+                    ripple_start = now + glide_delay
+                    self._ripples.append({"x": cx, "y": cy, "start": ripple_start, "color": col})
                     if btn == "double":
-                        self._ripples.append({"x": cx, "y": cy, "start": now + 0.12, "color": col})
+                        self._ripples.append({"x": cx, "y": cy, "start": ripple_start + 0.12, "color": col})
                     redraw_cursor = True
                 elif cmd == "cursor_clear":
                     self._cursor_visible = False
@@ -798,21 +867,37 @@ class SkydiveOverlayHUD:
             return
 
         self._set_visible(True)
-        if redraw_status or self._status_visible:
-            if not redraw_status:
-                self._pulse_phase += 1
+        if redraw_status or redraw_answer or redraw_target or redraw_cursor:
+            self._raise_topmost()
+        if redraw_status or redraw_answer or redraw_target or (self._current_target is not None):
+            self._pulse_phase += 1
+        elif self._status_visible:
+            self._pulse_phase += 1
+        if redraw_status:
             self._draw_status_pill()
+        elif self._status_visible and getattr(self, "_status_halo_id", None) and getattr(self, "_status_dot_center", None):
+            dot_cx, dot_cy = self._status_dot_center  # type: ignore[misc]
+            halo_r = 5.5 + (self._pulse_phase % 6) * 0.55
+            self.canvas.coords(
+                self._status_halo_id,
+                dot_cx - halo_r, dot_cy - halo_r, dot_cx + halo_r, dot_cy + halo_r,
+            )
         if redraw_answer:
             self._draw_answer_card()
         if redraw_target or self._current_target is not None:
-            self._pulse_phase += 1
             self._draw_target()
         if redraw_cursor or self._cursor_visible or self._ripples:
             self._draw_ripples(now)
             self._draw_ai_cursor(now)
 
+        # Keep status pill & answer card cleanly readable above any target ring or cursor glow
+        if self._status_visible:
+            self.canvas.tag_raise("status_pill")
+        if self._answer_visible:
+            self.canvas.tag_raise("answer_card")
+
         animating = bool(self._ripples or (self._cursor_visible and (now - self._cursor_move_start) < CURSOR_GLIDE_DURATION_S))
-        self.root.after(33 if animating else 55, self._tick)
+        self.root.after(16 if animating else 55, self._tick)
 
     def run(self) -> None:
         self.root.mainloop()

@@ -65,6 +65,8 @@ _SEARCH = {
     "bing": "https://www.bing.com/search?q=",
     "duckduckgo": "https://duckduckgo.com/?q=",
     "wikipedia": "https://en.wikipedia.org/w/index.php?search=",
+    "chatgpt": "https://chatgpt.com/?q=",
+    "perplexity": "https://www.perplexity.ai/search?q=",
 }
 _BROWSER = r"(?:(?:microsoft )?edge|(?:google )?chrome|(?:mozilla )?firefox|brave|(?:web )?browser|new tab)"
 _REPOS = r"(?:repos?|repositories|repository)"
@@ -342,6 +344,30 @@ def link_request(text: str) -> str | None:
         return label[:-8].strip()
     named = re.fullmatch(r"(?:link|result) (?:called |named |for |to )?(.+)|(.+) (?:link|(?:search )?result)", label, re.I)
     return (named[1] or named[2]).strip("\"'") if named else None
+
+
+def parse_followup_destination(text: str) -> dict | None:
+    """Parse short follow-up destination fragments like 'in ChatGPT', 'on YouTube', or 'in Edge'."""
+    cleaned = " ".join((text or "").split()).rstrip(".!?").strip()
+    cleaned = re.sub(
+        r"^(?:(?:(?:hey |ok )?(?:sky ?dive|veritas)|please|actually|no|sorry|i meant|do it|search|try|ask|open it|look it up)[, ]+)+",
+        "",
+        cleaned,
+        flags=re.I,
+    ).strip()
+    m = re.fullmatch(r"(?:in|on|using|via|with)\s+(?:the\s+|my\s+)?(.{1,36})", cleaned, re.I)
+    if not m:
+        return None
+    dest = m[1].strip("\"' ").strip()
+    browser_m = re.fullmatch(rf"({_BROWSER})", dest, re.I)
+    if browser_m:
+        return {"kind": "browser", "target": browser_m[1].lower()}
+    key = re.sub(r"\s+", "", dest.lower())
+    if key in _SEARCH:
+        return {"kind": "search_site", "target": key}
+    if key in _SITES:
+        return {"kind": "site", "target": key, "url": "https://" + _SITES[key] + "/"}
+    return None
 
 
 def parse_browser(text: str) -> dict | None:

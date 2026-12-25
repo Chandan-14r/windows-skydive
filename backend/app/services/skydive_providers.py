@@ -383,7 +383,12 @@ def _select_compat_candidates(cfg: dict[str, Any], explicit_model: str = "") -> 
     if explicit_model.strip():
         return [explicit_model.strip()]
     if cfg.get("model"):
-        return [str(cfg["model"]).strip()]
+        pinned = str(cfg["model"]).strip()
+        if cfg.get("is_groq"):
+            return list(dict.fromkeys([pinned, *GROQ_DEFAULT_MODELS]))
+        if cfg.get("base_url") == OPENAI_DEFAULT_BASE_URL:
+            return list(dict.fromkeys([pinned, *OPENAI_DEFAULT_MODELS]))
+        return [pinned]
     if cfg.get("is_groq"):
         return list(GROQ_DEFAULT_MODELS)
     if cfg.get("base_url") == OPENAI_DEFAULT_BASE_URL:

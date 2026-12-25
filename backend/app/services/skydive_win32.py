@@ -1263,6 +1263,18 @@ def send_unicode_text(
     return out
 
 
+def allow_set_foreground(pid: int = -1) -> None:
+    """Permit a launched or existing target app/browser to take foreground focus over Skydive."""
+    if sys.platform != "win32" or _user32 is None or os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        ASFW_ANY = 0xFFFFFFFF
+        target_pid = ASFW_ANY if int(pid) < 0 else int(pid)
+        _user32.AllowSetForegroundWindow(ctypes.c_uint(target_pid))
+    except Exception:
+        pass
+
+
 def launch_target(command_or_path: str, args: str = "") -> dict[str, Any]:
     """Launch an application, folder, URI, or .lnk shortcut via Win32 ShellExecuteW / os.startfile / explorer."""
     ensure_thread_dpi()
@@ -1270,6 +1282,8 @@ def launch_target(command_or_path: str, args: str = "") -> dict[str, Any]:
     arg_str = str(args or "").strip()
     if not target:
         raise ValueError("Empty launch target")
+
+    allow_set_foreground(-1)
 
     # Encoded URL segments must never be interpreted as %ENVIRONMENT_VARIABLES%.
     expanded = target if target.lower().startswith(("https://", "http://")) else os.path.expandvars(os.path.expanduser(target))

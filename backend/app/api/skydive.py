@@ -25,9 +25,18 @@ from app.services import (
     skydive_alarms,
     skydive_app_packs,
     skydive_browser,
+    skydive_files,
+    skydive_mark,
+    skydive_memory,
     skydive_overlay_bridge,
+    skydive_plugins,
+    skydive_proactive,
     skydive_providers,
+    skydive_research,
+    skydive_routines,
     skydive_social_poster,
+    skydive_suite,
+    skydive_wake,
     skydive_writer,
 )
 from app.services.skydive_engine import (
@@ -180,6 +189,10 @@ class VoiceTranscript(BaseModel):
 def voice_intent(body: VoiceTranscript):
     """Classify only. The normal session API still enforces policy before execution."""
     text = body.transcript.strip()
+    if skydive_mark.parse(text):
+        return {"intent": {"kind": "mark_lviii", "goal": text, "mode": "act"}}
+    if skydive_suite.parse_command(text):
+        return {"intent": {"kind": "mark_lviii", "goal": text, "mode": "act"}}
     if skydive_browser.parse_browser(text):
         return {"intent": {"kind": "browser", "goal": text, "mode": "act"}}
     return {"intent": None}
@@ -304,6 +317,12 @@ def _check_github_update_sync() -> dict:
 @router.get("/update-check")
 async def get_update_check():
     return await asyncio.to_thread(_check_github_update_sync)
+
+
+@router.get("/mark-lviii")
+def mark_dashboard():
+    """Read-only local panel. Actions still go through normal Act sessions."""
+    return skydive_mark.execute({"action": "dashboard"})
 
 
 @router.get("/status")
@@ -712,29 +731,28 @@ def clear_skydive_overlay():
 @router.post("/overlay/test-cursor")
 async def test_ghost_cursor_route():
     """Safely demonstrate the Virtual AI Ghost Cursor & rounded Answer Card without clicking real apps."""
-    import ctypes
-    try:
-        sw = int(ctypes.windll.user32.GetSystemMetrics(0)) or 1920
-        sh = int(ctypes.windll.user32.GetSystemMetrics(1)) or 1080
-    except Exception:
-        sw, sh = 1920, 1080
-    p1 = (int(sw * 0.34), int(sh * 0.42))
-    p2 = (int(sw * 0.62), int(sh * 0.56))
-    overlay_controller.show_status("Skydive · Ghost Cursor demo", color="#38bdf8", visible=True, ttl_ms=4200)
+    # Always read PerMonitorV2 physical pixels — bare GetSystemMetrics returns 1536x864 on 125% DPI!
+    sw, sh = await asyncio.to_thread(get_primary_screen_size)
+    sw = max(800, int(sw or 1920))
+    sh = max(600, int(sh or 1080))
+    p1 = (int(sw * 0.38), int(sh * 0.44))
+    p2 = (int(sw * 0.60), int(sh * 0.54))
+    overlay_controller.warm_up()
+    overlay_controller.show_status("Skydive · Ghost Cursor demo", color="#38bdf8", visible=True, ttl_ms=5200)
     overlay_controller.show_answer(
         "Ghost Cursor active",
-        "Your virtual AI pointer glides smoothly and pulses on verified clicks — without locking your real mouse.",
+        f"Aligned to physical display ({sw}×{sh}). Watching live glides & click ripples on screen.",
         color="#38bdf8",
-        ttl_ms=4200,
+        ttl_ms=5200,
     )
-    overlay_controller.move_cursor(p1[0], p1[1], label="Gliding…", color="#38bdf8", ttl_ms=3400)
+    overlay_controller.move_cursor(p1[0], p1[1], label="Gliding…", color="#38bdf8", ttl_ms=4200)
 
     async def _step2() -> None:
-        await asyncio.sleep(0.42)
-        overlay_controller.pulse_click(p2[0], p2[1], button="left", label="Demo click", color="#10b981", ttl_ms=2600)
+        await asyncio.sleep(0.55)
+        overlay_controller.pulse_click(p2[0], p2[1], button="left", label="Demo click", color="#10b981", ttl_ms=3400)
 
     asyncio.create_task(_step2())
-    return {"ok": True, "points": [p1, p2], "message": "Ghost Cursor demo gliding across your primary display."}
+    return {"ok": True, "screen": [sw, sh], "points": [p1, p2], "message": "Ghost Cursor demo gliding across your primary display."}
 
 
 class OverlayHotkeyRequest(BaseModel):
@@ -920,3 +938,437 @@ async def resolve_camera_rps_round(payload: RpsResolveRequest):
         return await asyncio.to_thread(camera_rps.resolve_rps_round, payload.round_id, payload.image_b64)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+# ── Mark LVIII Full Suite APIs (Memory, Research, Wake, Alerts, Routines, Files, Plugins) ──
+
+class MemoryUpsertRequest(BaseModel):
+    category: str = Field(default="notes", max_length=32)
+    key: str = Field(..., min_length=1, max_length=64)
+    value: str = Field(..., min_length=1, max_length=1000)
+    tags: list[str] = Field(default_factory=list)
+
+
+class MemorySearchRequest(BaseModel):
+    query: str = Field(default="", max_length=300)
+    category: str | None = None
+    limit: int = Field(default=12, ge=1, le=50)
+
+
+class PersonaUpdateRequest(BaseModel):
+    assistant_name: str | None = None
+    user_call_name: str | None = None
+    tone: str | None = None
+    preferred_language: str | None = None
+    verbosity: str | None = None
+    custom_instructions: str | None = None
+    proactive_greetings: bool | None = None
+
+
+@router.get("/memory")
+def get_memory_snapshot():
+    return skydive_memory.snapshot()
+
+
+@router.post("/memory")
+def save_memory_item(body: MemoryUpsertRequest):
+    try:
+        return {"ok": True, **skydive_memory.remember(body.category, body.key, body.value, tags=body.tags)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/memory/search")
+def search_memory_items(body: MemorySearchRequest):
+    return {"results": skydive_memory.search_memory(body.query, category=body.category, limit=body.limit)}
+
+
+@router.delete("/memory/{category}/{key}")
+def delete_memory_item(category: str, key: str):
+    removed = skydive_memory.forget(category, key)
+    return {"ok": removed, "removed": removed}
+
+
+@router.put("/memory/persona")
+def update_memory_persona(body: PersonaUpdateRequest):
+    try:
+        return {"ok": True, "persona": skydive_memory.update_persona(body.model_dump(exclude_none=True))}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+class ResearchStartRequest(BaseModel):
+    question: str = Field(..., min_length=3, max_length=400)
+    agent: str = Field(default="researcher", max_length=32)
+    minutes: int | None = Field(default=None, ge=1, le=30)
+
+
+class ResearchSteerRequest(BaseModel):
+    note: str = Field(..., min_length=1, max_length=300)
+
+
+@router.get("/research")
+def list_research_tasks():
+    return {"tasks": skydive_research.list_tasks(), "agents": skydive_research.list_agents_payload()}
+
+
+@router.get("/research/agents")
+def list_research_agents():
+    return {"agents": skydive_research.list_agents_payload()}
+
+
+@router.post("/research")
+def start_research_task(body: ResearchStartRequest):
+    try:
+        task = skydive_research.start_task(body.question, agent_name=body.agent, minutes=body.minutes, run_async=True)
+        return {"ok": True, "task": task}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/research/{task_id}")
+def get_research_task(task_id: str):
+    task = skydive_research.get_task(task_id)
+    if task is None:
+        raise HTTPException(404, "Research task not found.")
+    return {"task": task}
+
+
+@router.post("/research/{task_id}/steer")
+def steer_research_task(task_id: str, body: ResearchSteerRequest):
+    try:
+        return {"ok": True, "task": skydive_research.steer_task(task_id, body.note)}
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/research/{task_id}/cancel")
+def cancel_research_task(task_id: str):
+    return {"ok": skydive_research.cancel_task(task_id)}
+
+
+@router.post("/research/{task_id}/finish")
+def finish_research_task_early(task_id: str):
+    return {"ok": skydive_research.finish_early(task_id)}
+
+
+class WakeConfigUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    phrases: list[str] | None = None
+    threshold: float | None = None
+    cooldown_seconds: float | None = None
+    engine: str | None = None
+    openwakeword_model: str | None = None
+    play_chime: bool | None = None
+    auto_listen_after_wake: bool | None = None
+
+
+class WakeMatchRequest(BaseModel):
+    transcript: str = Field(..., max_length=600)
+    enforce_cooldown: bool = True
+
+
+@router.get("/wake")
+def get_wake_status():
+    return skydive_wake.status()
+
+
+@router.put("/wake")
+def update_wake_config(body: WakeConfigUpdateRequest):
+    try:
+        cfg = skydive_wake.update_config(body.model_dump(exclude_none=True))
+        return {"ok": True, "config": cfg}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/wake/match")
+def match_wake_phrase(body: WakeMatchRequest):
+    return skydive_wake.match_transcript(body.transcript, enforce_cooldown=body.enforce_cooldown)
+
+
+@router.post("/wake/test")
+def test_wake_phrase(body: WakeMatchRequest):
+    return skydive_wake.match_transcript(body.transcript, enforce_cooldown=False, source="test")
+
+
+@router.get("/wake/events")
+def list_wake_events():
+    return {"events": skydive_wake.get_events(25)}
+
+
+class ProactiveConfigRequest(BaseModel):
+    enabled: bool | None = None
+    hardware_alerts: bool | None = None
+    cpu_threshold: int | None = None
+    ram_threshold: int | None = None
+    disk_threshold: int | None = None
+    battery_low_threshold: int | None = None
+    alert_cooldown_minutes: int | None = None
+    windows_toast: bool | None = None
+    checkin_enabled: bool | None = None
+    min_silence_minutes: int | None = None
+    checkin_cooldown_minutes: int | None = None
+
+
+class MonitorAddRequest(BaseModel):
+    topic: str = Field(..., min_length=2, max_length=80)
+
+
+@router.get("/proactive")
+def get_proactive_snapshot():
+    return skydive_proactive.snapshot()
+
+
+@router.put("/proactive/config")
+def update_proactive_config(body: ProactiveConfigRequest):
+    return {"ok": True, "config": skydive_proactive.update_config(body.model_dump(exclude_none=True))}
+
+
+@router.post("/proactive/check-now")
+async def run_proactive_check_now():
+    metrics = await asyncio.to_thread(skydive_proactive.sample_system_metrics)
+    fired = await asyncio.to_thread(skydive_proactive.evaluate_thresholds, metrics)
+    mon_fired = await asyncio.to_thread(skydive_proactive.check_monitors, force=True)
+    return {"ok": True, "metrics": metrics, "alerts_fired": len(fired) + len(mon_fired), "snapshot": skydive_proactive.snapshot()}
+
+
+@router.post("/proactive/alerts/{alert_id}/ack")
+def ack_proactive_alert(alert_id: str):
+    return {"ok": skydive_proactive.ack_alert(alert_id)}
+
+
+@router.post("/proactive/alerts/clear")
+def clear_proactive_alerts():
+    return {"ok": True, "cleared": skydive_proactive.clear_alerts()}
+
+
+@router.post("/proactive/monitors")
+def add_proactive_monitor(body: MonitorAddRequest):
+    try:
+        return {"ok": True, **skydive_proactive.add_monitor(body.topic)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.delete("/proactive/monitors/{slug}")
+def remove_proactive_monitor(slug: str):
+    return {"ok": skydive_proactive.remove_monitor(slug)}
+
+
+@router.post("/proactive/check-in")
+def generate_proactive_checkin():
+    built = skydive_proactive.build_checkin_prompt()
+    return {"ok": True, **built}
+
+
+class RoutinePayload(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    kind: Literal["say", "command", "research", "briefing"] = "say"
+    text: str = Field(default="", max_length=600)
+    trigger: dict = Field(default_factory=dict)
+    quiet: bool | None = None
+    enabled: bool = True
+
+
+class RoutineUpdatePayload(BaseModel):
+    name: str | None = None
+    kind: Literal["say", "command", "research", "briefing"] | None = None
+    text: str | None = None
+    trigger: dict | None = None
+    quiet: bool | None = None
+    enabled: bool | None = None
+
+
+class RoutineSettingsPayload(BaseModel):
+    quiet_hours: str = Field(default="", max_length=20)
+
+
+@router.get("/routines")
+def get_routines_snapshot():
+    return skydive_routines.snapshot()
+
+
+@router.post("/routines")
+def create_routine(body: RoutinePayload):
+    try:
+        return {"ok": True, "routine": skydive_routines.add_routine(body.model_dump())}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.put("/routines/settings")
+def save_routine_settings(body: RoutineSettingsPayload):
+    try:
+        return {"ok": True, **skydive_routines.update_settings(body.quiet_hours)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.put("/routines/{rid}")
+def edit_routine(rid: str, body: RoutineUpdatePayload):
+    try:
+        return {"ok": True, "routine": skydive_routines.update_routine(rid, body.model_dump(exclude_none=True))}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.delete("/routines/{rid}")
+def remove_routine(rid: str):
+    try:
+        return {"ok": skydive_routines.delete_routine(rid)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/routines/{rid}/run")
+def run_routine_now(rid: str):
+    try:
+        return skydive_routines.run_now(rid)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+class FileFolderRequest(BaseModel):
+    folder: str = Field(default="Downloads", max_length=400)
+
+
+class FileSearchRequest(BaseModel):
+    folder: str = Field(default="Downloads", max_length=400)
+    query: str = Field(..., min_length=1, max_length=120)
+
+
+class FileOrganizeApplyRequest(BaseModel):
+    folder: str = Field(default="Downloads", max_length=400)
+    moves: list[dict[str, str]] | None = None
+
+
+class FileActionRequest(BaseModel):
+    action: Literal["mkdir", "rename", "move", "copy", "trash"]
+    path: str = Field(..., min_length=1, max_length=500)
+    destination: str = Field(default="", max_length=500)
+    new_name: str = Field(default="", max_length=200)
+
+
+@router.post("/files/list")
+def files_list(body: FileFolderRequest):
+    try:
+        return skydive_files.list_folder(body.folder)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/files/search")
+def files_search(body: FileSearchRequest):
+    try:
+        return skydive_files.search_files(body.folder, body.query)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/files/organize/plan")
+def files_organize_plan(body: FileFolderRequest):
+    try:
+        return skydive_files.plan_organize(body.folder)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/files/organize/apply")
+def files_organize_apply(body: FileOrganizeApplyRequest):
+    try:
+        return skydive_files.apply_organize(body.folder, moves=body.moves)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/files/duplicates")
+def files_duplicates(body: FileFolderRequest):
+    try:
+        return skydive_files.find_duplicates(body.folder)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/files/action")
+def files_action(body: FileActionRequest):
+    try:
+        return skydive_files.perform_action(
+            body.action,
+            path=body.path,
+            destination=body.destination,
+            new_name=body.new_name,
+        )
+    except (ValueError, FileExistsError, FileNotFoundError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/files/undo")
+def files_undo():
+    return skydive_files.undo_last()
+
+
+@router.get("/files/history")
+def files_history():
+    return {"history": skydive_files.get_history()}
+
+
+class PluginToggleRequest(BaseModel):
+    enabled: bool
+
+
+class PluginConfigRequest(BaseModel):
+    values: dict = Field(default_factory=dict)
+
+
+class PluginRunRequest(BaseModel):
+    parameters: dict = Field(default_factory=dict)
+
+
+class PluginInstallRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=64)
+    code: str = Field(..., min_length=1, max_length=64000)
+
+
+@router.get("/plugins")
+def plugins_list():
+    return {"plugins": skydive_plugins.list_plugins()}
+
+
+@router.post("/plugins/reload")
+def plugins_reload():
+    return {"ok": True, "plugins": skydive_plugins.reload_plugins()}
+
+
+@router.get("/plugins/template")
+def plugins_template():
+    return {"template": skydive_plugins.get_template()}
+
+
+@router.post("/plugins/install")
+def plugins_install(body: PluginInstallRequest):
+    try:
+        return skydive_plugins.install_plugin(body.filename, body.code)
+    except (ValueError, SyntaxError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/plugins/{name}/toggle")
+def plugins_toggle(name: str, body: PluginToggleRequest):
+    try:
+        return {"ok": True, **skydive_plugins.set_enabled(name, body.enabled)}
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.put("/plugins/{name}/config")
+def plugins_config(name: str, body: PluginConfigRequest):
+    try:
+        return {"ok": True, **skydive_plugins.update_settings(name, body.values)}
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/plugins/{name}/run")
+async def plugins_run(name: str, body: PluginRunRequest):
+    return await asyncio.to_thread(skydive_plugins.run_plugin, name, body.parameters)

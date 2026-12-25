@@ -9,6 +9,22 @@ export interface LiveVoiceTurn {
   id: string;
   role: "user" | "assistant";
   text: string;
+  status?: "completed" | "error" | "aborted";
+  model?: string;
+  latencyMs?: number | null;
+}
+
+function joinTranscriptChunks(prev: string, chunk: string): string {
+  if (!prev) return chunk;
+  if (!chunk) return prev;
+  if (/\s$/.test(prev) || /^\s/.test(chunk)) return prev + chunk;
+  if (/[.?!,;:]/.test(prev[prev.length - 1]) && /^[A-Za-z0-9]/.test(chunk[0])) {
+    return `${prev} ${chunk}`;
+  }
+  if (/[a-z0-9]$/.test(prev) && /^[A-Z]/.test(chunk)) {
+    return `${prev} ${chunk}`;
+  }
+  return prev + chunk;
 }
 
 interface UseSkydiveLiveVoiceOptions {
@@ -64,7 +80,7 @@ const NON_COMMAND_REMARKS = new Set([
 const EXPLICIT_DESKTOP_IMPERATIVE_RE =
   /\b(call|comment|post|message|visit|navigate|look\s+up|open|launch|start|run|type|write|ask|enter|input|paste|click|double[- ]?click|right[- ]?click|tap|press|hotkey|scroll|a little more|a bit more|minimize|maximize|restore|unmaximize|snap|split|resize|scale|zoom|shrink|enlarge|screenshot|capture|snip|shut\s*down|power\s*off|turn\s*off|restart|reboot|lock|sleep|close|dismiss|focus|switch\s+to|go\s+to|go\s+back|go\s+forward|browse|select|drag|move|point\s+(?:at|to)|spotlight|highlight|show\s+me|where\s+is|locate|find|compute|calculate|search|refresh|reload|reopen|new\s+tab|next\s+tab|previous\s+tab|last\s+tab|tab\s+[1-9]|address\s+bar|page\s*down|page\s*up|volume|mute|unmute|full\s*screen|bold|italicize|underline|copy|cut|undo|redo|delete|remove|clear|save|cancel\s+shut\s*down|confirm|send\s+(?:it|that|the\s+message)|yes\s+confirm|yes\s+send|go\s+ahead|follow|subscribe|remind|reminder|timer|rock\s+paper\s+scissors)\b/i;
 
-const DIRECT_COMMAND = /^(?:(?:please|hey sky ?dive|can you|could you|would you|now|then|next|also)[, ]+)*(?:scroll|click|tap|play|watch|confirm|cancel|stop|abort|call|voice call|video call|send|search|find|open|close|dismiss|post|comment|message|draft|type|write|a little more|a bit more)\b/i;
+const DIRECT_COMMAND = /^(?:(?:please|hey sky ?dive|can you|could you|would you|now|then|next|also)[, ]+)*(?:scroll|click|tap|play|watch|confirm|cancel|stop|abort|call|voice call|video call|send|search|find|open|close|dismiss|post|comment|message|draft|type|write|a little more|a bit more|in (?:chat ?gpt|perplexity|youtube|google|bing|duckduckgo|github|wikipedia|reddit|edge|chrome|firefox|brave|gemini|claude)|on (?:chat ?gpt|perplexity|youtube|google|bing|duckduckgo|github|wikipedia|reddit|edge|chrome|firefox|brave|gemini|claude))\b/i;
 
 function isExplicitDesktopCommand(
   rawText: string,
@@ -72,7 +88,7 @@ function isExplicitDesktopCommand(
 ): boolean {
   const trimmed = rawText.trim();
   if (!trimmed) return false;
-  if (intent?.kind === "browser") return true;
+  if (intent?.kind === "browser" || intent?.kind === "mark_lviii") return true;
   if (DIRECT_COMMAND.test(trimmed)) return true;
   if (/^(?:chat\s*gpt|(?:google\s+)?gemini|x|twitter|git\s*hub|youtube|gmail|reddit|wikipedia|claude|perplexity)[.!?]?$/i.test(trimmed)) return true;
   if (intent?.kind === "empty" || intent?.kind === "query" || intent?.kind === "navigate") {
@@ -564,16 +580,51 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
   const [modelTranscript, setModelTranscript] = useState("");
   const [conversationHistory, setConversationHistory] = useState<LiveVoiceTurn[]>([]);
   const commandTurn = useRef(false);
-  const recordCommand = useCallback((id: string, goal: string, result: string) => {
-    setConversationHistory((previous) => {
-      if (previous.some((turn) => turn.id === id)) return previous;
-      return [
-        ...previous.slice(-18),
-        { id: "goal-" + id, role: "user", text: goal },
-        { id, role: "assistant", text: result },
-      ];
-    });
-  }, []);
+  const recordCommand = useCallback(
+    (
+      id: string,
+      goal: string,
+      result: string,
+      meta?: { status?: "completed" | "error" | "aborted"; model?: string; latencyMs?: number | null },
+    ) => {
+      setConversationHistory((previous) => {
+        const idx = previous.findIndex((turn) => turn.id === id);
+        if (idx >= 0) {
+          const cur = previous[idx];
+          if (
+            cur.status === meta?.status &&
+            cur.model === meta?.model &&
+            cur.latencyMs === meta?.latencyMs &&
+            cur.text === result
+          ) {
+            return previous;
+          }
+          const next = previous.slice();
+          next[idx] = {
+            ...cur,
+            text: result,
+            status: meta?.status ?? cur.status,
+            model: meta?.model ?? cur.model,
+            latencyMs: meta?.latencyMs ?? cur.latencyMs,
+          };
+          return next;
+        }
+        return [
+          ...previous.slice(-18),
+          { id: "goal-" + id, role: "user", text: goal },
+          {
+            id,
+            role: "assistant",
+            text: result,
+            status: meta?.status,
+            model: meta?.model,
+            latencyMs: meta?.latencyMs,
+          },
+        ];
+      });
+    },
+    [],
+  );
   const [pendingDraft, setPendingDraft] = useState<WhatsAppDraftItem | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -1144,7 +1195,7 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
             const chunk = msg.text;
             const startsFresh = userTurnDoneRef.current;
             userTurnDoneRef.current = false;
-            const nextU = (startsFresh ? chunk : `${userTurnTextRef.current}${chunk}`).slice(-1500);
+            const nextU = (startsFresh ? chunk : joinTranscriptChunks(userTurnTextRef.current, chunk)).slice(-1500);
             if (startsFresh) setModelTranscript("");
             userTurnTextRef.current = nextU;
             setUserTranscript(nextU);
@@ -1152,7 +1203,7 @@ export function useSkydiveLiveVoice(options: UseSkydiveLiveVoiceOptions = {}) {
             const chunk = msg.text;
             const startsFresh = modelTurnDoneRef.current;
             modelTurnDoneRef.current = false;
-            const nextM = (startsFresh ? chunk : `${modelTurnTextRef.current}${chunk}`).slice(-8000);
+            const nextM = (startsFresh ? chunk : joinTranscriptChunks(modelTurnTextRef.current, chunk)).slice(-8000);
             modelTurnTextRef.current = nextM;
             if (!commandTurn.current) setModelTranscript(nextM);
           } else if (msg.type === "turn_complete") {

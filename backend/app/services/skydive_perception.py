@@ -363,7 +363,7 @@ def _collect_builtin_entries() -> list[dict[str, Any]]:
     specs: list[tuple[str, str, list[str]]] = [
         ("Calculator", "calc.exe", ["calc", "calculator", "win calc", "windows calculator"]),
         ("Notepad", "notepad.exe", ["notepad", "text editor", "note pad"]),
-        ("File Explorer", "explorer.exe", ["explorer", "file explorer", "files", "this pc", "my computer"]),
+        ("File Explorer", "explorer.exe", ["explorer", "file explorer", "file manager", "windows explorer", "files", "my files", "this pc", "my computer"]),
         ("Display Settings", "ms-settings:display", ["display settings", "display", "screen resolution", "monitor settings"]),
         ("Settings", "ms-settings:", ["settings", "windows settings", "system settings"]),
         ("Task Manager", "taskmgr.exe", ["task manager", "taskmgr", "processes"]),

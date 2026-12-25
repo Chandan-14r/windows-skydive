@@ -32,6 +32,8 @@ Name: "autostart"; Description: "Start Windows Skydive when I sign in to Windows
 Source: "..\backend\dist\windows-skydive\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\frontend\dist\*"; DestDir: "{app}\frontend\dist"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\app_packs\*.json"; DestDir: "{app}\app_packs"; Flags: onlyifdoesntexist
+Source: "..\plugins\*.py"; DestDir: "{app}\plugins"; Flags: ignoreversion
+Source: "..\agents\*.md"; DestDir: "{app}\agents"; Flags: ignoreversion
 Source: "..\.env.example"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

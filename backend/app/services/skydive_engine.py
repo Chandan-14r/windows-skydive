@@ -467,16 +467,28 @@ class OverlayController:
                     continue
                 if not self._spawn_proc():
                     continue
+                if cmd == "warm":
+                    continue
                 if self._proc and self._proc.stdin:
                     try:
                         self._proc.stdin.write(json.dumps(payload) + "\n")
                         self._proc.stdin.flush()
                     except Exception:
                         self._close_proc()
+                        if self._spawn_proc() and self._proc and self._proc.stdin:
+                            try:
+                                self._proc.stdin.write(json.dumps(payload) + "\n")
+                                self._proc.stdin.flush()
+                            except Exception:
+                                self._close_proc()
             except Exception:
                 self._close_proc()
             finally:
                 self._queue.task_done()
+
+    def warm_up(self) -> None:
+        """Pre-spawn the withdrawn click-through HUD so the very first command renders in <20ms."""
+        self._send({"cmd": "warm"})
 
     def _send(self, payload: dict[str, Any]) -> None:
         self._ensure_worker()
@@ -2013,6 +2025,51 @@ def _parse_fast_path_intent(goal: str) -> dict[str, Any] | None:
         skydive_opensky.local_router.reset()
         return web
 
+    # 0c1b. Conversational destination follow-up (e.g. "Search for Virat Kohli." -> "in ChatGPT")
+    followup_dest = skydive_browser.parse_followup_destination(core)
+    if followup_dest is not None:
+        recent_q = _get_recent_query()
+        if recent_q:
+            r_term = str(recent_q.get("search_term") or "").strip()
+            r_url = str(recent_q.get("url") or "").strip()
+            if followup_dest["kind"] == "search_site" and r_term:
+                target_site = followup_dest["target"]
+                dest_url = skydive_browser._SEARCH[target_site] + urllib.parse.quote_plus(r_term)
+                if skydive_browser.safe_destination(dest_url):
+                    skydive_opensky.local_router.reset()
+                    return {
+                        "kind": "browser_search",
+                        "browser_name": "Browser",
+                        "browser_launch": "",
+                        "query": f"{r_term} on {target_site}",
+                        "url": dest_url,
+                        "follow": None,
+                        "search_term": r_term,
+                    }
+            elif followup_dest["kind"] == "browser" and r_url and skydive_browser.safe_destination(r_url):
+                b_name, b_launch = _resolve_browser_launch(followup_dest["target"])
+                skydive_opensky.local_router.reset()
+                return {
+                    "kind": "browser_search",
+                    "browser_name": b_name,
+                    "browser_launch": b_launch,
+                    "query": r_term or r_url,
+                    "url": r_url,
+                    "follow": None,
+                    "search_term": r_term,
+                }
+            elif followup_dest["kind"] == "site" and skydive_browser.safe_destination(followup_dest["url"]):
+                skydive_opensky.local_router.reset()
+                return {
+                    "kind": "browser_search",
+                    "browser_name": "Browser",
+                    "browser_launch": "",
+                    "query": followup_dest["target"],
+                    "url": followup_dest["url"],
+                    "follow": None,
+                    "search_term": "",
+                }
+
     # 0c2. Close/dismiss popup/dialog/modal via visible Close button
     if re.fullmatch(
         r"(?:close|dismiss)(?: (?:this|the|that))? (?:popup|pop-up|dialog|dialogue|modal|banner|alert|overlay|prompt)[.!?]*",
@@ -2489,6 +2546,80 @@ def _activate_link(x: int, y: int) -> None:
 _SEARCH_TITLE = re.compile(r"google search| - (?:microsoft )?bing|duckduckgo|search results|^repositories\b", re.I)
 # A short-lived hint helps distinguish several open results tabs without storing browser history.
 _recent_search: tuple[float, int, str] | None = None
+_recent_query_lock = threading.Lock()
+_recent_query_ctx: dict[str, Any] | None = None
+
+
+def _record_recent_query(search_term: str = "", url: str = "", browser_launch: str = "") -> None:
+    global _recent_query_ctx
+    clean_term = " ".join((search_term or "").split()).strip()
+    clean_url = str(url or "").strip()
+    if not clean_term and not clean_url:
+        return
+    with _recent_query_lock:
+        prev = dict(_recent_query_ctx) if _recent_query_ctx else {}
+        _recent_query_ctx = {
+            "search_term": clean_term or str(prev.get("search_term") or ""),
+            "url": clean_url or str(prev.get("url") or ""),
+            "browser_launch": str(browser_launch or prev.get("browser_launch") or ""),
+            "at": time.monotonic(),
+        }
+
+
+def _get_recent_query(max_age_sec: float = 180.0) -> dict[str, Any] | None:
+    with _recent_query_lock:
+        if not _recent_query_ctx:
+            return None
+        if (time.monotonic() - float(_recent_query_ctx.get("at") or 0.0)) > max_age_sec:
+            return None
+        return dict(_recent_query_ctx)
+
+
+async def _focus_browser_window_after_open(
+    launch: str,
+    prev_fg: dict[str, Any],
+    runtime: ActiveSessionRuntime,
+    expected_hint: str = "",
+) -> int:
+    """Bring the target browser window in front of Windows Skydive after opening a URL/tab."""
+    if os.name != "nt" or os.environ.get("PYTEST_CURRENT_TEST"):
+        return 0
+    prev_hwnd = int(prev_fg.get("hwnd") or 0)
+    prev_proc = str(prev_fg.get("process_name") or "").lower()
+    want_proc = Path(launch).name.lower() if launch else ""
+    if prev_proc in _BROWSER_PROC_NAMES and (not want_proc or want_proc == prev_proc) and not _is_veritas_browser_window(str(prev_fg.get("title") or ""), prev_proc):
+        return prev_hwnd
+    hint_low = (expected_hint or "").strip().lower()
+    for attempt in range(10):
+        if await _async_abortable_sleep(runtime, 0.08):
+            return 0
+        fg_now = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
+        fg_proc = str(fg_now.get("process_name") or "").lower()
+        fg_hwnd = int(fg_now.get("hwnd") or 0)
+        if fg_hwnd and fg_proc in _BROWSER_PROC_NAMES and not _is_veritas_browser_window(str(fg_now.get("title") or ""), fg_proc):
+            if not want_proc or fg_proc == want_proc:
+                return fg_hwnd
+        if attempt in (0, 2, 5, 8):
+            wins = await asyncio.to_thread(list_open_windows_sync, 16)
+            candidates = []
+            for w in wins:
+                whwnd = int(w.get("hwnd") or 0)
+                wproc = str(w.get("process") or "").lower()
+                wtitle = str(w.get("title") or "")
+                if not whwnd or wproc not in _BROWSER_PROC_NAMES:
+                    continue
+                if _is_veritas_browser_window(wtitle, wproc):
+                    continue
+                if want_proc and wproc != want_proc:
+                    continue
+                score = 2 if (hint_low and hint_low in wtitle.lower()) else 1
+                candidates.append((score, whwnd))
+            if candidates:
+                candidates.sort(key=lambda item: item[0], reverse=True)
+                target_hwnd = candidates[0][1]
+                await asyncio.to_thread(skydive_win32.window_show_command, "focus", target_hwnd)
+                return target_hwnd
+    return 0
 
 
 def _matches_page(title: str, expected: str) -> bool:
@@ -2769,10 +2900,14 @@ async def _try_fast_path_v2(
         actual_y: int | None = None,
         grounding_note: str = "",
     ) -> None:
-        frame = await asyncio.to_thread(capture_desktop_frame, 960, 960, True)
-        fname = f"{session_id}_{step_idx}.png"
-        fpath = SKYDIVE_FRAMES_DIR / fname
-        await asyncio.to_thread(fpath.write_bytes, frame.png_bytes)
+        # Mark verifies state through Windows. Its receipts need no desktop image.
+        frame_hash = frame_url = ""
+        if used_model not in ("mark-lviii", "mark-lviii-suite"):
+            frame = await asyncio.to_thread(capture_desktop_frame, 960, 960, True)
+            fname = f"{session_id}_{step_idx}.png"
+            fpath = SKYDIVE_FRAMES_DIR / fname
+            await asyncio.to_thread(fpath.write_bytes, frame.png_bytes)
+            frame_hash, frame_url = frame.sha256, f"/api/skydive/frames/{fname}"
         emitted = await asyncio.to_thread(
             _persist_skydive_step_record,
             session_id=session_id,
@@ -2789,8 +2924,8 @@ async def _try_fast_path_v2(
             safety_decision={},
             safety_status="allowed",
             grounding_note=grounding_note,
-            frame_sha256=frame.sha256,
-            frame_url=f"/api/skydive/frames/{fname}",
+            frame_sha256=frame_hash,
+            frame_url=frame_url,
             latency_ms=latency_ms,
             used_model=used_model,
         )
@@ -2913,6 +3048,11 @@ async def _try_fast_path_v2(
                 wins = await asyncio.to_thread(list_open_windows_sync, 8) if (idx % 3 == 2) else []
                 verified_title = _window_matches_target(target, fg, wins)
                 if verified_title:
+                    # If Skydive still holds foreground, actively bring the newly launched app in front.
+                    if _is_veritas_browser_window(str(fg.get("title") or ""), str(fg.get("process_name") or "").lower()):
+                        found_hwnd, _ = _find_open_hwnd_for_target(target, {}, wins or await asyncio.to_thread(list_open_windows_sync, 12))
+                        if found_hwnd:
+                            await asyncio.to_thread(skydive_win32.window_show_command, "focus", found_hwnd)
                     break
 
         latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -3018,6 +3158,7 @@ async def _try_fast_path_v2(
             "used_model": model_tag,
             "step_count": 1,
             "ok": True,
+            "answer_card_shown": True,
             "final_summary": answer_text,
         }
 
@@ -3035,6 +3176,9 @@ async def _try_fast_path_v2(
             return None
         result = await asyncio.to_thread(_open_browser_tab, launch, dest_url, fg, runtime)
         host_lbl = urllib.parse.urlsplit(dest_url).hostname or dest_url
+        if result.get("launched") and result.get("method") != "new_tab":
+            await _focus_browser_window_after_open(launch, fg, runtime, expected_hint=host_lbl.removeprefix("www."))
+        _record_recent_query(search_term="", url=dest_url, browser_launch=launch)
         step_ms = int((time.perf_counter() - t0) * 1000)
         await _record_step(
             1,
@@ -3101,7 +3245,10 @@ async def _try_fast_path_v2(
             result = await asyncio.to_thread(_open_browser_tab, launch, url, fg, runtime)
             if runtime.abort_flag.is_set():
                 return None
-            await _async_abortable_sleep(runtime, 0.25)
+            if result.get("launched") and result.get("method") != "new_tab":
+                host_hint = (urllib.parse.urlsplit(url).hostname or "").lower().removeprefix("www.").split(".")[0]
+                await _focus_browser_window_after_open(launch, fg, runtime, expected_hint=parsed.get("search_term") or host_hint)
+            await _async_abortable_sleep(runtime, 0.2)
             steps = 1
             await _record_step(1, "browser_search", {"url": url, "browser": launch, **result},
                                f"Open {url} in a new tab", int((time.perf_counter() - t0) * 1000))
@@ -3109,6 +3256,11 @@ async def _try_fast_path_v2(
                 return {"used_model": "win32-browser-fast", "step_count": steps, "ok": False,
                         "final_summary": "Navigation stopped before the URL was submitted."}
             summary = f"Requested a new tab for {url}."
+            _record_recent_query(
+                search_term=str(parsed.get("search_term") or ""),
+                url=url,
+                browser_launch=launch,
+            )
             global _recent_search
             repo_list = url.startswith("https://github.com/repos?") or url == "https://github.com/repos"
             expected = "Repositories" if repo_list else parsed["search_term"] or parsed["query"]
@@ -3347,6 +3499,26 @@ async def _try_fast_path_v2(
             except asyncio.TimeoutError:
                 return missed("Text recognition timed out. No click was made.")
         if not hit or hit.get("ambiguous"):
+            # SYSTEMIC FIX: If literal UIA/OCR misses (e.g. "any news article", "sponsored ads",
+            # "Reels icon on the left sidebar", partial headlines), hand off to the AI Vision/UIA
+            # planner when a provider is configured — instead of hard-failing with "No click was made."!
+            can_ai_plan = (
+                not _is_whatsapp(original)
+                and not _is_veritas_browser_window(original.get("title", ""), original.get("process_name", ""))
+                and not taskbar
+                and not parsed.get("avoid_window_close")
+                and (
+                    _is_openai_compat_configured()
+                    or bool(str(getattr(settings, "gemini_api_key", "") or "").strip())
+                )
+            )
+            if can_ai_plan:
+                if show_overlay:
+                    overlay_controller.show_status(
+                        f"Skydive · Looking visually for '{target_text[:36]}'…",
+                        color="#38bdf8", visible=True, ttl_ms=5000,
+                    )
+                return None
             return missed(f"Could not uniquely identify '{target_text}' in the active window. No click was made.")
         if parsed.get("avoid_window_close") and int(hit.get("norm_y") or 0) < 55 and int(hit.get("norm_x") or 0) > 940:
             return missed("Only the main window Close button was found, not a popup Close button. No click was made.")
@@ -3380,7 +3552,13 @@ async def _try_fast_path_v2(
                 await asyncio.to_thread(skydive_win32.click_mouse, px, py, mouse_btn, mouse_clicks, 0.0)
             if show_overlay:
                 btn_lbl = "double" if mouse_clicks == 2 else mouse_btn
-                overlay_controller.pulse_click(px, py, button=btn_lbl, label=hit["name"][:40], color="#10b981", ttl_ms=2600)
+                # Snap ripple to actual physical Win32 cursor coordinate if it landed cleanly near target
+                try:
+                    cur_px, cur_py = _get_physical_cursor_pos()
+                    rx, ry = (cur_px, cur_py) if (abs(cur_px - px) <= 24 and abs(cur_py - py) <= 24) else (px, py)
+                except Exception:
+                    rx, ry = px, py
+                overlay_controller.pulse_click(rx, ry, button=btn_lbl, label=hit["name"][:40], color="#10b981", ttl_ms=2600)
                 overlay_controller.show_status(f"Skydive · Clicked '{hit['name'][:42]}'", color="#10b981", visible=True, ttl_ms=2600)
             step_ms = int((time.perf_counter() - t0) * 1000)
             step_action = "right_click" if mouse_btn == "right" else ("double_click" if mouse_clicks == 2 else "click")
@@ -5044,6 +5222,13 @@ async def run_skydive_session_loop(
         used_model = MODEL_POOLS.get(speed_tier, MODEL_POOLS["fast"])[0]
 
         # Skydive v2.5 Zero-Turn OS Skills & App Fast-Path (ACT mode: <200ms, no browser blink)
+        if show_overlay and mode == "act" and not re.match(r"^(?:scroll|volume|mute|unmute|pause|resume)\b", goal.strip(), re.I):
+            overlay_controller.show_status(
+                f"Skydive · {goal.strip()[:64]}",
+                color="#38bdf8",
+                visible=True,
+                ttl_ms=8000,
+            )
         fast_res = await _try_fast_path_v2(
             session_id,
             runtime,
@@ -5069,7 +5254,13 @@ async def run_skydive_session_loop(
                     color="#14b8a6" if mode == "act" else "#38bdf8",
                     visible=True,
                 )
-            if mode == "act" and auto_minimize_browser:
+            fg_pre = await asyncio.to_thread(skydive_win32.get_foreground_window_info)
+            fg_is_skydive = _is_veritas_browser_window(
+                str(fg_pre.get("title") or ""),
+                str(fg_pre.get("process_name") or "").lower(),
+            )
+            goal_mentions_skydive = bool(re.search(r"\b(?:skydive|veritas)\b", goal, re.I))
+            if mode == "act" and (auto_minimize_browser or (fg_is_skydive and not goal_mentions_skydive)):
                 minimized_windows = await asyncio.to_thread(_minimize_veritas_browser_windows)
                 if minimized_windows:
                     await asyncio.sleep(0.28)
@@ -5079,6 +5270,7 @@ async def run_skydive_session_loop(
             step_history: list[str] = []
             had_pointer_action = False
             any_visual_change = False
+            transient_window_retries = 0
             visual_guard = skydive_opensky.OpenSkyVisualGuard()
             sys_instruction = _build_skydive_system_instruction(mode)
             os_ctx = await asyncio.to_thread(build_desktop_context_prompt, screen_w, screen_h, speed_tier != "fast")
@@ -5339,7 +5531,46 @@ async def run_skydive_session_loop(
                             observed_window,
                         )
                         if exec_res.get("blocked"):
-                            final_summary = exec_res["reason"]
+                            reason_txt = str(exec_res.get("reason") or "")
+                            if (
+                                reason_txt == "The active window changed during planning."
+                                and transient_window_retries < 2
+                                and not runtime.abort_flag.is_set()
+                            ):
+                                transient_window_retries += 1
+                                step_index = max(0, step_index - 1)
+                                try:
+                                    frame_disk_path.unlink(missing_ok=True)
+                                except Exception:
+                                    pass
+                                if show_overlay:
+                                    overlay_controller.clear_target()
+                                    overlay_controller.show_status(
+                                        "Skydive · Window updated, re-checking…",
+                                        color="#38bdf8",
+                                        visible=True,
+                                        ttl_ms=5000,
+                                    )
+                                fresh_frame = await asyncio.to_thread(capture_desktop_frame, 960, 960, True)
+                                latest_png_bytes = fresh_frame.png_bytes
+                                contents.append(
+                                    types.Content(
+                                        role="user",
+                                        parts=[
+                                            types.Part.from_text(
+                                                text=(
+                                                    "The active window changed while you were planning the last step. "
+                                                    "Re-observe this fresh screenshot and continue the user's goal accurately."
+                                                )
+                                            ),
+                                            types.Part.from_bytes(data=fresh_frame.png_bytes, mime_type="image/png"),
+                                        ],
+                                    )
+                                )
+                                aborted_mid_turn = False
+                                duplicate_type_stop = True
+                                break
+                            final_summary = reason_txt
                             blocked = aborted_mid_turn = True
                             break
                         if ex_x is not None:
@@ -5375,20 +5606,23 @@ async def run_skydive_session_loop(
                         had_pointer_action = True
                     if vg_changed:
                         any_visual_change = True
-                        # Fire the click ripple ONLY after verified action success (never on no-op/failed clicks
-                        # and never before post_frame capture so the ripple cannot pollute visual_guard pixel diffs)
-                        if (
-                            show_overlay
-                            and mode == "act"
-                            and not aborted_mid_turn
-                            and not action_result.get("error")
-                            and action_result.get("ok") is not False
-                            and px_x is not None
-                            and px_y is not None
-                            and fname in ("click", "click_at", "double_click", "right_click")
-                        ):
-                            btn = "double" if fname == "double_click" else "right" if fname == "right_click" else "left"
-                            overlay_controller.pulse_click(px_x, px_y, button=btn, label=intent)
+                    # Always drive the Ghost Cursor + click ripple feedback after pointer/type actions
+                    # (emerald on verified visual change, amber if click had no visible pixel diff)
+                    if (
+                        show_overlay
+                        and mode == "act"
+                        and not aborted_mid_turn
+                        and not action_result.get("error")
+                        and px_x is not None
+                        and px_y is not None
+                        and fname in ("click", "click_at", "double_click", "right_click", "move", "hover_at", "drag_and_drop", "type", "type_text_at")
+                    ):
+                        btn = "double" if fname == "double_click" else "right" if fname == "right_click" else "left"
+                        if fname in ("click", "click_at", "double_click", "right_click"):
+                            pulse_color = "#10b981" if (vg_changed and action_result.get("ok") is not False) else "#f59e0b"
+                            overlay_controller.pulse_click(px_x, px_y, button=btn, label=intent[:44], color=pulse_color, ttl_ms=3400)
+                        else:
+                            overlay_controller.move_cursor(px_x, px_y, label=intent[:44], color="#38bdf8", ttl_ms=3200)
                     elif mode == "act" and fname in ("click", "click_at", "double_click"):
                         vg_note = (
                             (vg_note + " ") if vg_note else ""
@@ -5482,6 +5716,9 @@ async def run_skydive_session_loop(
                         break
 
                 if duplicate_type_stop:
+                    if transient_window_retries > 0 and not final_summary:
+                        duplicate_type_stop = False
+                        continue
                     break
 
                 if aborted_mid_turn or runtime.abort_flag.is_set():
@@ -5522,20 +5759,41 @@ async def run_skydive_session_loop(
 
         if show_overlay and mode == "act":
             overlay_controller.clear_target()
+            quiet_micro_skill = bool(
+                re.match(r"^(?:scroll|volume|mute|unmute|pause|resume)\b", goal.strip(), re.I)
+                and not blocked
+            )
             if blocked:
                 overlay_controller.show_status(
-                    f"Skydive · {final_summary[:64]}",
+                    "Skydive · Needs attention",
                     color="#f43f5e",
                     visible=True,
-                    ttl_ms=3600,
+                    ttl_ms=7000,
                 )
+                if final_summary:
+                    overlay_controller.show_answer(
+                        goal.strip()[:64] or "Action failed",
+                        final_summary,
+                        color="#f43f5e",
+                        ttl_ms=7500,
+                    )
             elif final_summary:
                 overlay_controller.show_status(
-                    f"Skydive · {final_summary[:64]}",
+                    f"Skydive · {final_summary[:82]}",
                     color="#10b981",
                     visible=True,
-                    ttl_ms=2600,
+                    ttl_ms=5200,
                 )
+                # Write full result / current situation onto the floating on-screen card
+                # (direct_answer already wrote its rich formatted card; skip cards for rapid scroll/volume tweaks)
+                already_showed_card = bool(fast_res and fast_res.get("answer_card_shown"))
+                if not quiet_micro_skill and not already_showed_card:
+                    overlay_controller.show_answer(
+                        goal.strip()[:64] or "Done",
+                        final_summary,
+                        color="#10b981",
+                        ttl_ms=6000,
+                    )
         elif show_overlay and mode == "guide":
             # Auto-hide Guide spotlight banner cleanly after 5.5s so desktop UI is never blocked
             overlay_controller.show_status(
